@@ -1,15 +1,52 @@
-from pydantic import BaseModel, Field
-from typing import Optional, Union, List
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from typing import Literal, Optional, Union, List
 from uuid import UUID
 
 # Data Models
 class BackgroundCheckRequest(BaseModel):
-    typedoc: str = Field(..., description="Document type, must be one of CC, CE, INT, NIT, PP, PPT, NOMBRE")
+    model_config = ConfigDict(extra="forbid")
+
+    typedoc: Literal["CC", "CE", "INT", "NIT", "PP", "PPT", "NOMBRE"]
     doc: Union[int, str] = Field(..., description="Document number, required unless typedoc is 'NOMBRE'")
     fechaE: Optional[str] = Field(None, description="Issue date in format dd/mm/yyyy, required for CE")
     name: Optional[str] = Field(None, description="Name of person, required for INT and PP")
     force: Optional[bool] = Field(None, description="Force consultation")
     resolve_name: Optional[bool] = Field(False, description="Resolve name ambiguity")
+
+    @field_validator("doc", mode="before")
+    @classmethod
+    def validate_doc(cls, value):
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ValueError("Invalid document")
+        if not str(value).strip() or len(str(value)) > 100:
+            raise ValueError("Invalid document")
+        return value
+
+
+class LaunchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: Union[str, int, None] = None
+    email: Optional[str] = None
+    provider: str
+    checks: List[BackgroundCheckRequest] = Field(min_length=1)
+
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def validate_user_id(cls, value):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (str, int))):
+            raise ValueError("Invalid user ID")
+        return value
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        if (self.user_id is None) == (self.email is None):
+            raise ValueError("Provide either user_id or email")
+        if not str(self.user_id if self.user_id is not None else self.email).strip():
+            raise ValueError("Identity must not be empty")
+        if not self.provider.strip():
+            raise ValueError("Provider must not be empty")
+        return self
 
 class BackgroundCheckResponse(BaseModel):
     email: str = Field(..., description="Email de la cuenta con la que se ejecuta la consulta")

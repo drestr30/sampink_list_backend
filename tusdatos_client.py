@@ -1,7 +1,9 @@
 import requests
 import base64
 import os
-from models import BackgroundCheckRequest, BackgroundCheckResponse, CheckStatusResponse
+from dataclasses import dataclass
+
+from models import BackgroundCheckRequest
 from db_operations import (
     get_check,
     get_outdated_results,
@@ -20,79 +22,84 @@ logging.basicConfig(level=logging.INFO)
 
 # Configuration - should be moved to environment variables
 TUSDATOS_API_BASE_URL = os.environ.get("TUSDATOS_API_BASE_URL", "https://docs.tusdatos.co/api")
-TUSDATOS_API_USERNAME = os.environ.get("TUSDATOS_API_USERNAME", "pruebas")
-TUSDATOS_API_PASSWORD = os.environ.get("TUSDATOS_API_PASSWORD", "password")
+TUSDATOS_API_USERNAME = os.environ.get("TUSDATOS_API_USERNAME", "")
+TUSDATOS_API_PASSWORD = os.environ.get("TUSDATOS_API_PASSWORD", "")
 
-VALID_DOC_TYPES = {'CC', 'CE', 'INT', 'NIT', 'PP', 'PPT', 'NOMBRE'}
 
-# Helper function to get headers
+def validate_provider_configuration():
+    if not TUSDATOS_API_BASE_URL or not TUSDATOS_API_USERNAME or not TUSDATOS_API_PASSWORD:
+        raise RuntimeError("Provider credentials are not configured")
+    try:
+        f"{TUSDATOS_API_USERNAME}:{TUSDATOS_API_PASSWORD}".encode("ascii")
+    except UnicodeEncodeError:
+        raise RuntimeError("Provider credentials are not supported") from None
+
+
 def get_headers():
-    logging.info(f"Using TUSDATOS_API_BASE_URL: {TUSDATOS_API_BASE_URL}")
-    logging.info(f"Using TUSDATOS_API_USERNAME: {TUSDATOS_API_USERNAME}")
+    validate_provider_configuration()
     auth_str = f"{TUSDATOS_API_USERNAME}:{TUSDATOS_API_PASSWORD}"
     base64_auth = base64.b64encode(auth_str.encode('ascii')).decode('ascii')
     return {"Authorization": f"Basic {base64_auth}", "Content-Type": "application/json"}
 
-def launch_verify(request_data: BackgroundCheckRequest) -> BackgroundCheckResponse:
-    """
-    Function to launch a background check request.
-    """
-    if request_data.typedoc not in VALID_DOC_TYPES:
-        return 400, f"Invalid document type: {request_data.typedoc}. Must be one of {VALID_DOC_TYPES}."
-    
-    payload = request_data.model_dump(exclude_none=True)
-    response = requests.post(f"{TUSDATOS_API_BASE_URL}/launch", headers=get_headers(), json=payload)
-    
-    if response.status_code == 200:
-    
-        response_data = response.json()
-        logging.info(f"Background check launched successfully {response}.")
-        logging.debug(f"Response data: {response_data}")
+@dataclass(frozen=True)
+class LaunchOutcome:
+    status: str
+    job_id: str | None
+    result_id: str | None
+    http_code: int | None
+    evidence: str
 
-        if response_data.get('jobid', None):
-            status = 'procesando'
-            jobid = response_data['jobid']
-            id = None
-        elif response_data.get('id'):
-            status = 'finalizado'
-            jobid = None
-            id = response_data['id']
-        else:  
-            status = 'error'
-            jobid = None
-            id = None
-        response_data = json.dumps(response_data, indent=4, ensure_ascii=False)
-    
-    else: 
-        logging.error(f"Error launching background check: {response.text}")
-        status = 'error'
-        jobid = None    
-        id = None
-        response_data = response.text
 
-    response_dict = {
-        "id": id,
-        "jobid": jobid,
-        "status": status,
-        "response_data": response_data
-    }
+def _provider_id(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    result = str(value).strip()
+    return result if result and len(result) <= 100 else None
 
-    return response.status_code, response_dict
 
-def get_job_status(job_id) -> str:
+def launch_verify(request_data: BackgroundCheckRequest) -> LaunchOutcome:
+    try:
+        response = requests.post(
+            f"{TUSDATOS_API_BASE_URL}/launch",
+            headers=get_headers(),
+            json=request_data.model_dump(exclude_none=True),
+            timeout=(5, 30),
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        logging.warning("Provider launch outcome uncertain: %s", type(exc).__name__)
+        return LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+
+    evidence = response.text
+    if 200 <= response.status_code < 300:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            job_id = _provider_id(data.get("jobid"))
+            result_id = _provider_id(data.get("id"))
+            if job_id:
+                return LaunchOutcome("procesando", job_id, None, response.status_code, evidence)
+            if result_id:
+                return LaunchOutcome("finalizado", None, result_id, response.status_code, evidence)
+        return LaunchOutcome("lanzamiento_incierto", None, None, response.status_code, evidence)
+
+    status = "error" if response.status_code in {400, 401, 403, 404, 405, 422} else "lanzamiento_incierto"
+    return LaunchOutcome(status, None, None, response.status_code, evidence)
+
+
+def get_job_status(job_id):
     """
     Function to get the status of a job using its job ID.
     """
     # Assuming TUSDATOS_API_BASE_URL and get_headers() are defined elsewhere
     # mocked_jobid = "6460fc34-4154-43db-9438-8c5a059304c0"
-    response = requests.get(f"{TUSDATOS_API_BASE_URL}/results/{job_id}", headers=get_headers())
-    
-    if response.status_code == 200:
-        status_data = response.json()
-        # status_model = CheckStatusResponse(**status_data)
-        return status_data
-    else:
-        return response.json()
+    response = requests.get(
+        f"{TUSDATOS_API_BASE_URL}/results/{job_id}", headers=get_headers(), timeout=(5, 30)
+    )
+    response.raise_for_status()
+    return response.json()
 
 def sync_pending_checks(tenant_id: int):
     """
@@ -126,19 +133,17 @@ def sync_pending_checks(tenant_id: int):
             logging.error(error_text)
             continue
 
+        if not isinstance(status_data, dict) or status_data.get("estado") not in {"procesando", "finalizado", "error"}:
+            raise ValueError("Invalid provider status response")
+        result_id = _provider_id(status_data.get("id"))
+        if status_data["estado"] == "finalizado" and result_id is None:
+            raise ValueError("Finalized provider status has no result ID")
         update_status_response(tenant_id, check_id, json.dumps(status_data))
-
-        try:
-            if status_data['estado'] == 'finalizado':
-                update_check_result_id(tenant_id, check_id, status_data['id'])
-
-            if status_data['estado'] != c_state:
-                update_check_status(tenant_id, check_id, status_data['estado'])
-                _state_changed = True
-        except KeyError as e:
-            logging.error(f"KeyError for check_id {check_id} with job_id {job_id}: {e}")
-            update_check_status(tenant_id, check_id, 'error')
-            continue
+        if status_data["estado"] == "finalizado":
+            update_check_result_id(tenant_id, check_id, result_id)
+        if status_data["estado"] != c_state:
+            update_check_status(tenant_id, check_id, status_data["estado"])
+            _state_changed = True
     return _state_changed
 
 def launch_check_results(job_id):

@@ -3,11 +3,55 @@
   "info": {
     "title": "Entity Watcher API",
     "version": "2.0.0",
-    "description": "Autenticacion y lecturas de fase 2. La creacion de consultas queda pendiente de la fase 3."
+    "description": "Consultas por tenant. Las fechas historicas se interpretan como UTC por decision operativa pendiente de confirmacion."
   },
   "components": {
     "securitySchemes": {
       "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+    },
+    "schemas": {
+      "LaunchItem": {
+        "type": "object",
+        "required": ["id", "doc", "status", "response"],
+        "properties": {
+          "id": {"type": "integer"},
+          "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+          "status": {"type": "string", "enum": ["procesando", "finalizado", "error", "lanzamiento_incierto"]},
+          "response": {"type": "string"}
+        }
+      },
+      "LaunchResult": {
+        "type": "object",
+        "required": ["status", "request_ids"],
+        "properties": {
+          "status": {"type": "string", "enum": ["success", "partial", "failed"]},
+          "request_ids": {"type": "array", "items": {"$ref": "#/components/schemas/LaunchItem"}},
+          "unprocessed": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ConsumptionGroup": {
+        "type": "object",
+        "required": ["reference_user_id", "identity_kind", "identity_value", "provider", "consultas", "descontadas", "sin_descuento", "desconocidas"],
+        "properties": {
+          "reference_user_id": {"type": "integer"},
+          "identity_kind": {"type": "string", "enum": ["external_id", "email", "legacy"]},
+          "identity_value": {"type": "string"},
+          "provider": {"type": "string"},
+          "consultas": {"type": "integer", "minimum": 0},
+          "descontadas": {"type": "integer", "minimum": 0},
+          "sin_descuento": {"type": "integer", "minimum": 0},
+          "desconocidas": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ConsumptionResult": {
+        "type": "object",
+        "required": ["current", "historical", "historical_timezone_assumption"],
+        "properties": {
+          "current": {"type": "array", "items": {"$ref": "#/components/schemas/ConsumptionGroup"}},
+          "historical": {"type": "array", "items": {"$ref": "#/components/schemas/ConsumptionGroup"}},
+          "historical_timezone_assumption": {"type": "string", "enum": ["UTC"]}
+        }
+      }
     },
     "parameters": {
       "checkId": {
@@ -22,11 +66,84 @@
   "paths": {
     "/api/backgroundCheck": {
       "post": {
-        "summary": "Creacion pendiente de la fase 3",
+        "summary": "Lanzar consultas para un actor de referencia",
+        "description": "Cada solicitud se guarda antes de llamar al proveedor. Una respuesta partial puede contener solicitudes aceptadas, rechazadas o inciertas. No relanzar automaticamente una solicitud incierta.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["provider", "checks"],
+                "oneOf": [{"required": ["user_id"]}, {"required": ["email"]}],
+                "properties": {
+                  "user_id": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                  "email": {"type": "string"},
+                  "provider": {"type": "string", "example": "tus-datos"},
+                  "checks": {
+                    "type": "array", "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["typedoc", "doc"],
+                      "properties": {
+                        "typedoc": {"type": "string", "enum": ["CC", "CE", "INT", "NIT", "PP", "PPT", "NOMBRE"]},
+                        "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                        "fechaE": {"type": "string", "nullable": true},
+                        "name": {"type": "string", "nullable": true},
+                        "force": {"type": "boolean", "nullable": true},
+                        "resolve_name": {"type": "boolean", "nullable": true}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
+          "200": {
+            "description": "Lote procesado; status es success o partial",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LaunchResult"}}}
+          },
+          "400": {"description": "Solicitud invalida; no se llama al proveedor"},
+          "401": {"description": "Clave invalida"},
+          "403": {"description": "Tenant o proveedor deshabilitado"},
+          "503": {"description": "Servicio no disponible; si hubo procesamiento devuelve request_ids y unprocessed"}
+        }
+      }
+    },
+    "/api/providers": {
+      "get": {
+        "summary": "Proveedores activos habilitados para el tenant",
+        "responses": {
+          "200": {"description": "Objeto providers con code y name"},
           "401": {"description": "Clave invalida"},
           "403": {"description": "Tenant deshabilitado"},
-          "503": {"description": "Creacion no disponible"}
+          "503": {"description": "Consulta no disponible"}
+        }
+      }
+    },
+    "/api/consumption": {
+      "get": {
+        "summary": "Consumo agrupado por actor y proveedor del tenant",
+        "description": "from es inclusivo y to exclusivo. Las fechas deben incluir zona horaria. Los historicos se agrupan aparte e interpretan como UTC, sin modificar los valores originales. user_id filtra identidades externas y no vincula identidades legacy.",
+        "parameters": [
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "user_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Consumo actual e historico por actor y proveedor",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConsumptionResult"}}}
+          },
+          "400": {"description": "Filtros invalidos"},
+          "401": {"description": "Clave invalida"},
+          "403": {"description": "Tenant deshabilitado"},
+          "503": {"description": "Consulta no disponible"}
         }
       }
     },

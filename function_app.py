@@ -1,12 +1,21 @@
 import json
 import logging
 import os
+from datetime import datetime, timezone
 
 import azure.functions as func
+from pydantic import ValidationError
 
 from auth import TenantContext, require_tenant
-from db_operations import get_check, get_check_results, get_outdated_results, get_processing_status
-from tusdatos_client import launch_report_html, launch_report_pdf, sync_pending_checks, update_pending_results
+from db_operations import (
+    create_check, get_check, get_check_results, get_consumption, get_enabled_provider,
+    get_outdated_results, get_processing_status, get_providers, save_launch_outcome,
+)
+from models import LaunchRequest
+from tusdatos_client import (
+    LaunchOutcome, launch_report_html, launch_report_pdf, launch_verify,
+    sync_pending_checks, update_pending_results, validate_provider_configuration,
+)
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -38,7 +47,117 @@ def _check_id(req: func.HttpRequest):
 @app.route(route="backgroundCheck", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
 @require_tenant
 def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
-    return func.HttpResponse("Check creation is unavailable until phase 3", status_code=503)
+    try:
+        body = LaunchRequest.model_validate(req.get_json())
+    except (ValueError, ValidationError):
+        return func.HttpResponse("Invalid request", status_code=400)
+
+    provider_code = body.provider.strip()
+    try:
+        provider = get_enabled_provider(tenant.tenant_id, provider_code)
+    except Exception:
+        logging.exception("Provider lookup failed")
+        return func.HttpResponse("Provider lookup unavailable", status_code=503)
+    if provider is None or provider_code != "tus-datos":
+        return func.HttpResponse("Provider not enabled", status_code=403)
+    try:
+        validate_provider_configuration()
+    except RuntimeError:
+        logging.error("Provider configuration unavailable")
+        return func.HttpResponse("Provider unavailable", status_code=503)
+
+    identity_kind = "external_id" if body.user_id is not None else "email"
+    identity_value = str(body.user_id if body.user_id is not None else body.email).strip()
+    results = []
+    messages = {
+        "procesando": "Consulta aceptada",
+        "finalizado": "Consulta finalizada",
+        "error": "Consulta rechazada",
+        "lanzamiento_incierto": "Lanzamiento incierto; no relanzar automaticamente",
+    }
+    for index, check in enumerate(body.checks):
+        payload = check.model_dump(exclude_none=True)
+        try:
+            check_id = create_check(tenant.tenant_id, provider["id"], identity_kind, identity_value, payload)
+        except Exception:
+            logging.exception("Could not persist check before launch")
+            return func.HttpResponse(
+                json.dumps({"status": "partial" if results else "failed", "request_ids": results,
+                            "unprocessed": len(body.checks) - index}),
+                status_code=503, mimetype="application/json",
+            )
+        try:
+            outcome = launch_verify(check)
+        except Exception as exc:
+            logging.error("Provider launch outcome uncertain: %s", type(exc).__name__)
+            outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+        try:
+            save_launch_outcome(tenant.tenant_id, check_id, outcome)
+        except Exception:
+            logging.exception("Could not persist launch outcome for check %s", check_id)
+            results.append({"id": check_id, "doc": check.doc, "status": "lanzamiento_incierto",
+                            "response": messages["lanzamiento_incierto"]})
+            return func.HttpResponse(
+                json.dumps({"status": "partial", "request_ids": results,
+                            "unprocessed": len(body.checks) - index - 1}),
+                status_code=503, mimetype="application/json",
+            )
+        results.append({"id": check_id, "doc": check.doc, "status": outcome.status,
+                        "response": messages[outcome.status]})
+
+    status = "partial" if any(item["status"] in {"error", "lanzamiento_incierto"} for item in results) else "success"
+    return func.HttpResponse(json.dumps({"status": status, "request_ids": results}), mimetype="application/json")
+
+
+@app.route(route="providers", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def providers(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        rows = get_providers(tenant.tenant_id)
+        return func.HttpResponse(json.dumps({"providers": [dict(row) for row in rows]}), mimetype="application/json")
+    except Exception:
+        logging.exception("Tenant provider lookup failed")
+        return func.HttpResponse("Provider lookup unavailable", status_code=503)
+
+
+def _utc_filter(value: str | None):
+    if value is None:
+        return None
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("Timezone is required")
+    return result.astimezone(timezone.utc)
+
+
+@app.route(route="consumption", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def consumption(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        date_from = _utc_filter(req.params.get("from"))
+        date_to = _utc_filter(req.params.get("to"))
+        user_id = req.params.get("user_id")
+        provider = req.params.get("provider")
+        if (date_from and date_to and date_from >= date_to) or (
+            user_id is not None and not user_id.strip()
+        ) or (provider is not None and not provider.strip()):
+            raise ValueError("Invalid filters")
+    except ValueError:
+        return func.HttpResponse("Invalid consumption filters", status_code=400)
+    try:
+        rows = get_consumption(
+            tenant.tenant_id, date_from, date_to,
+            user_id.strip() if user_id is not None else None,
+            provider.strip() if provider is not None else None,
+        )
+        result = {"current": [], "historical": [], "historical_timezone_assumption": "UTC"}
+        for row in rows:
+            entry = dict(row)
+            historical = entry.pop("legacy")
+            result["historical" if historical else "current"].append(entry)
+        return func.HttpResponse(json.dumps(result), mimetype="application/json")
+    except Exception:
+        logging.exception("Tenant consumption lookup failed")
+        return func.HttpResponse("Consumption unavailable", status_code=503)
 
 
 @app.route(route="backgroundCheckSyncStatus", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
