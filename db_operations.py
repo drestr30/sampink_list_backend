@@ -66,7 +66,8 @@ def get_enabled_provider(tenant_id: int, code: str):
         conn.close()
 
 
-def create_check(tenant_id: int, provider_id: int, identity_kind: str, identity_value: str, payload: dict):
+def create_check(tenant_id: int, provider_id: int, identity_kind: str, identity_value: str, payload: dict,
+                 pending_balance: bool = False):
     conn = connect_db()
     try:
         with conn:
@@ -92,12 +93,16 @@ def create_check(tenant_id: int, provider_id: int, identity_kind: str, identity_
                     """INSERT INTO public.backgroundcheck_requests
                        (tenant_id, reference_user_id, provider_id, requested_at,
                         document, typedoc, payload, jobid, status)
-                       VALUES (%s, %s, %s, now(), %s, %s, %s, NULL, 'lanzando')
+                       VALUES (%s, %s, %s, now(), %s, %s, %s, NULL, %s)
                        RETURNING id""",
                     (tenant_id, reference["id"], provider_id, str(payload["doc"]),
-                     payload["typedoc"], json.dumps(payload)),
+                     payload["typedoc"], json.dumps(payload),
+                     "pendiente_saldo" if pending_balance else "lanzando"),
                 )
-                return cursor.fetchone()["id"]
+                check_id = cursor.fetchone()["id"]
+                if pending_balance:
+                    cursor.execute("INSERT INTO public.ew_pending_balance(request_id) VALUES (%s)", (check_id,))
+                return check_id
     finally:
         conn.close()
 

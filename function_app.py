@@ -7,6 +7,7 @@ import azure.functions as func
 from pydantic import ValidationError
 
 from auth import TenantContext, require_tenant
+from balance_queue import observe_balance, pending_for_tenant, process_queue
 from db_operations import (
     create_check, get_check, get_check_results, get_consumption, get_enabled_provider,
     get_outdated_results, get_processing_status, get_providers, save_launch_outcome,
@@ -74,11 +75,22 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
         "finalizado": "Consulta finalizada",
         "error": "Consulta rechazada",
         "lanzamiento_incierto": "Lanzamiento incierto; no relanzar automaticamente",
+        "pendiente_saldo": "Consulta pendiente por falta de saldo",
     }
     for index, check in enumerate(body.checks):
         payload = check.model_dump(exclude_none=True)
         try:
-            check_id = create_check(tenant.tenant_id, provider["id"], identity_kind, identity_value, payload)
+            balance = observe_balance(provider["id"])
+        except Exception:
+            logging.exception("Balance lookup unavailable")
+            return func.HttpResponse(
+                json.dumps({"status": "partial" if results else "failed", "request_ids": results,
+                            "unprocessed": len(body.checks) - index}),
+                status_code=503, mimetype="application/json",
+            )
+        try:
+            check_id = create_check(tenant.tenant_id, provider["id"], identity_kind, identity_value, payload,
+                                    pending_balance=balance.amount == 0)
         except Exception:
             logging.exception("Could not persist check before launch")
             return func.HttpResponse(
@@ -86,6 +98,10 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
                             "unprocessed": len(body.checks) - index}),
                 status_code=503, mimetype="application/json",
             )
+        if balance.amount == 0:
+            results.append({"id": check_id, "doc": check.doc, "status": "pendiente_saldo",
+                            "response": messages["pendiente_saldo"]})
+            continue
         try:
             outcome = launch_verify(check)
         except Exception as exc:
@@ -169,12 +185,28 @@ def backgroundCheckSyncStatus(req: func.HttpRequest, tenant: TenantContext) -> f
         if changed or get_outdated_results(tenant.tenant_id):
             update_pending_results(tenant.tenant_id)
         return func.HttpResponse(
-            json.dumps({"status": "success", "processing": needs_sync}),
+            json.dumps({"status": "success", "processing": needs_sync,
+                        "pending_balance": pending_for_tenant(tenant.tenant_id)}),
             mimetype="application/json",
         )
     except Exception:
         logging.exception("Tenant synchronization failed")
         return func.HttpResponse("Synchronization unavailable", status_code=503)
+
+
+@app.function_name(name="balance_queue")
+@app.timer_trigger(schedule=os.environ.get("BALANCE_QUEUE_SCHEDULE", "0 */5 * * * *"),
+                   arg_name="timer", run_on_startup=False, use_monitor=True)
+def balance_queue(timer: func.TimerRequest) -> None:
+    enabled = os.environ.get("BALANCE_QUEUE_ENABLED", "false").lower()
+    if enabled != "true":
+        if enabled != "false":
+            logging.error("Invalid BALANCE_QUEUE_ENABLED setting")
+        return
+    try:
+        process_queue()
+    except Exception:
+        logging.exception("Balance queue processing failed")
 
 
 @app.route(route="backgroundCheckResults/{check_id}", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)

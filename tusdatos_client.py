@@ -2,6 +2,7 @@ import requests
 import base64
 import os
 from dataclasses import dataclass
+from datetime import date
 
 from models import BackgroundCheckRequest
 from db_operations import (
@@ -48,6 +49,50 @@ class LaunchOutcome:
     result_id: str | None
     http_code: int | None
     evidence: str
+
+
+@dataclass(frozen=True)
+class Balance:
+    amount: int
+    purchase_amount: int
+    purchase_date: str
+
+
+class BalanceError(Exception):
+    def __init__(self, reason: str, http_code: int | None = None):
+        super().__init__(reason)
+        self.http_code = http_code
+
+
+def get_balance() -> Balance:
+    base_url = TUSDATOS_API_BASE_URL.rstrip("/")
+    if not base_url.endswith("/api"):
+        base_url += "/api"
+    try:
+        response = requests.get(
+            f"{base_url}/plans",
+            params={"exclude": "checks"}, headers=get_headers(), timeout=(5, 30),
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise BalanceError(type(exc).__name__) from None
+    if response.status_code != 200:
+        raise BalanceError("http_error", response.status_code)
+    try:
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("Invalid balance")
+        amount = data["amount"]
+        purchase_amount = data["purchase_amount"]
+        purchase_date = data["purchase_date"]
+        if (type(amount) is not int or type(purchase_amount) is not int
+                or not 0 <= amount <= 2147483647 or not 0 <= purchase_amount <= 2147483647
+                or not isinstance(purchase_date, str)):
+            raise ValueError("Invalid balance fields")
+        date.fromisoformat(purchase_date)
+    except (ValueError, KeyError, TypeError):
+        raise BalanceError("invalid_response", response.status_code) from None
+    return Balance(amount, purchase_amount, purchase_date)
 
 
 def _provider_id(value):

@@ -16,7 +16,7 @@
         "properties": {
           "id": {"type": "integer"},
           "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-          "status": {"type": "string", "enum": ["procesando", "finalizado", "error", "lanzamiento_incierto"]},
+          "status": {"type": "string", "enum": ["procesando", "finalizado", "error", "lanzamiento_incierto", "pendiente_saldo"]},
           "response": {"type": "string"}
         }
       },
@@ -67,7 +67,7 @@
     "/api/backgroundCheck": {
       "post": {
         "summary": "Lanzar consultas para un actor de referencia",
-        "description": "Cada solicitud se guarda antes de llamar al proveedor. Una respuesta partial puede contener solicitudes aceptadas, rechazadas o inciertas. No relanzar automaticamente una solicitud incierta.",
+        "description": "Se verifica saldo antes de cada consulta. Si es cero, se guarda pendiente_saldo para revision despues de 24 horas. Si el saldo no se puede validar, devuelve 503 sin procesar la consulta. No relanzar automaticamente una solicitud incierta.",
         "requestBody": {
           "required": true,
           "content": {
@@ -151,7 +151,7 @@
       "get": {
         "summary": "Sincronizar consultas del tenant autenticado",
         "responses": {
-          "200": {"description": "Estado de procesamiento"},
+          "200": {"description": "Estado de procesamiento y pending_balance con IDs pendientes del tenant"},
           "401": {"description": "Clave invalida"},
           "403": {"description": "Tenant deshabilitado"},
           "503": {"description": "Sincronizacion no disponible"}
