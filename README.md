@@ -1,260 +1,30 @@
-# Sampink Lists Backend API
+# Entity Watcher Backend
 
-This project provides a set of HTTP endpoints for managing background checks and user-related operations. The API is built using Azure Functions.
+Backend de Azure Functions, PostgreSQL y TusDatos. La fase 2 autentica las rutas de negocio mediante `X-API-Key` y limita las lecturas y la sincronización al tenant. Las rutas legacy de usuarios y la sincronización global fueron retiradas.
 
-## Endpoints
+La creación de consultas responde 503 hasta implementar la fase 3. No desplegar como reemplazo funcional hasta completar el corte.
 
-### 1. `POST /backgroundCheck`
-Launches a background check for a user.
+## Configuración
 
-#### Request Body
-```json
-{
-  "user_id": int,
-  "checks": [
-    {
-      "typedoc": "CC",
-      "doc": "123456789",
-      "fechaE": "01/01/2020",
-    }
-  ]
-}
+Configurar las variables de [.env.example](.env.example). La conexión PostgreSQL exige SSL por defecto; `PGSSLMODE=disable` es una excepción explícita solo para pruebas locales. Ejecutar las migraciones manualmente en orden, con respaldo probado y escritores detenidos; la fase 2 añade [003_auth.sql](migrations/003_auth.sql).
+
+Gestionar las claves con un rol autorizado distinto del runtime. En la copia local sin SSL:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+$env:PGSSLMODE = "disable"
+python -m scripts.manage_keys issue sampi
+python -m scripts.manage_keys list sampi
+python -m scripts.manage_keys revoke sampi <id>
+Remove-Item Env:\PGSSLMODE
 ```
 
-#### Response
-- **200 OK**
-  ```json
-  {
-    "status": "success",
-    "request_ids": [
-      {
-        "id": 1,
-        "doc": "123456789",
-        "status": "procesando",
-        "response": "..."
-      }
-    ]
-  }
-  ```
-- **400 Bad Request**
-  ```json
-  {
-    "status": "failed",
-    "message": "No requests processed due to insufficient credits"
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
+La emisión muestra el secreto una sola vez: entregarlo por canal seguro, sin guardarlo en logs ni argumentos. El listado no muestra hashes ni secretos. El rol runtime no debe poder consultar contraseñas legacy ni el archivo de duplicados.
 
----
+Para crear un rol runtime nuevo sin contraseña, un administrador puede ejecutar `psql -X -v ON_ERROR_STOP=1 -v runtime_role=NOMBRE -f scripts\create_runtime_role.sql` sobre la base seleccionada. El rol se crea en el servidor completo, pero los permisos se otorgan en esa base; asignar su contraseña por un canal seguro y configurar sus credenciales en el runtime. Este rol cubre la fase 2 y requerirá permisos adicionales para fases posteriores.
 
-### 2. `GET /getUserChecks/{user_id}`
-Retrieves all background checks for a specific user.
+Para Azure Functions local, los valores de `local.settings.json` prevalecen sobre `.env` en el proceso de la aplicación. Mantener ambos archivos fuera de Git y reservar las credenciales administrativas para la gestión de claves y migraciones.
 
-#### Path Parameters
-- `user_id` (integer): The ID of the user.
+Para iniciar el host local con el entorno virtual activado, ejecutar `func start`.
 
-#### Response
-- **200 OK**
-  ```json
-  {
-    "status": "success",
-    "checks": [
-      {
-        "id": 1,
-        "doc": "123456789",
-        "status": "procesando",
-        "timestamp": "2023-10-01 12:00:00"
-      }
-    ]
-  }
-  ```
-- **404 Not Found**
-  ```json
-  {
-    "status": "failed",
-    "message": "No pending checks found"
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
-
----
-
-### 3. `GET /backgroundCheckSyncStatus/{user_id}`
-Synchronizes the status of pending background checks for a user.
-
-#### Path Parameters
-- `user_id` (integer): The ID of the user.
-
-#### Response
-- **200 OK**
-  ```json
-  {
-    "status": "success",
-    "processing": true
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
-
----
-
-### 4. `GET /backgroundCheckResults/{check_id}`
-Retrieves the results of a specific background check.
-
-#### Path Parameters
-- `check_id` (integer): The ID of the background check.
-
-#### Response
-- **200 OK**
-  ```json
-  {
-    "dict_hallazgos": {
-      "altos": [...],
-      "medios": [...],
-      "bajos": [...]
-    },
-    ...
-  }
-  ```
-- **400 Bad Request**
-  ```json
-  {
-    "error": "check_id is required"
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
-
----
-
-### 5. `POST /registerUser`
-Registers a new user.
-
-#### Request Body
-```json
-{
-  "username": "user@example.com",
-  "password" : "stringpassword",
-  "credits": 10
-}
-```
-`password` and `credits` are optional (`credits` defaults to 0).
-
-#### Response
-- **200 OK**
-  ```json
-  {
-    "status": "success",
-    "user_id": 1
-  }
-  ```
-- **400 Bad Request**
-  ```json
-  {
-    "status": "failed",
-    "message": "User already exists",
-    "user_id": 1
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
-
----
-
-### 6. `POST /login`
-Retrieves the user ID for a given username.
-
-#### Request Body
-```json
-{
-  "username": "user@example.com",
-  "password" : "stringpassword"
-}
-```
-
-#### Response
-- **200 OK**
-  ```json
-  {
-    "status": "success",
-    "user_id": 1
-  }
-  ```
-- **404 Not Found**
-  ```json
-  {
-    "status": "failed",
-    "message": "User not found"
-  }
-  ```
-- **500 Internal Server Error**
-  ```json
-  {
-    "error": "Internal server error ..."
-  }
-  ```
-
-### 7. `GET /api/getUserInfo`
-
-Retrieves information about the authenticated user.
-
-**Request:**
-- Method: `GET`
-- URL: `/api/getUserInfo`
-- Headers: 
-  - `Authorization: Bearer <token>`
-
-**Response:**
-- Status: `200 OK`
-- Body:
-  ```json
-  {
-    "status": "success",
-    "username": "register mail",
-    "credits": "number of available credits",
-    // ...other user fields...
-  }
-  ```
----
-
-## Requirements
-Install the dependencies listed in `requirements.txt`:
-```bash
-pip install -r requirements.txt
-```
-
----
-
-## Running Locally
-1. Set up the environment variables in a `.env` file.
-2. Start the Azure Functions runtime:
-   ```bash
-   func start
-   ```
-
----
-
-## License
-This project is licensed under the MIT License.
+La interfaz Swagger está disponible en `/api/docs`. La [documentación integral](DOCUMENTACION.md) describe el sistema legacy y debe leerse como referencia histórica hasta completar la fase 3.

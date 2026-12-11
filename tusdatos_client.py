@@ -2,7 +2,15 @@ import requests
 import base64
 import os
 from models import BackgroundCheckRequest, BackgroundCheckResponse, CheckStatusResponse
-from db_operations import * #get_pending_checks, update_check_status, get_check, save_backgroundCheck_result
+from db_operations import (
+    get_check,
+    get_outdated_results,
+    get_pending_checks,
+    save_backgroundCheck_result,
+    update_check_result_id,
+    update_check_status,
+    update_status_response,
+)
 import logging
 import json
 logging.basicConfig(level=logging.INFO)
@@ -86,13 +94,13 @@ def get_job_status(job_id) -> str:
     else:
         return response.json()
 
-def sync_pending_checks(user_id=None):
+def sync_pending_checks(tenant_id: int):
     """
     Function to sync the check status of a user.
     """
-    checks_list = get_pending_checks(user_id)
+    checks_list = get_pending_checks(tenant_id)
     if not checks_list:
-        return {"message": "No pending checks found."}
+        return False
     
     _state_changed = False
     for check in checks_list:
@@ -113,23 +121,23 @@ def sync_pending_checks(user_id=None):
         
         if status_data is None:
             error_text = f"Failed to fetch status for check_id {check_id} with job_id {job_id} after {max_retries} retries."
-            update_status_response(check_id, error_text)
-            update_check_status(check_id, 'procesando')
+            update_status_response(tenant_id, check_id, error_text)
+            update_check_status(tenant_id, check_id, 'procesando')
             logging.error(error_text)
             continue
 
-        update_status_response(check_id, json.dumps(status_data))
+        update_status_response(tenant_id, check_id, json.dumps(status_data))
 
         try:
             if status_data['estado'] == 'finalizado':
-                update_check_result_id(check_id, status_data['id'])
+                update_check_result_id(tenant_id, check_id, status_data['id'])
 
             if status_data['estado'] != c_state:
-                update_check_status(check_id, status_data['estado'])
+                update_check_status(tenant_id, check_id, status_data['estado'])
                 _state_changed = True
         except KeyError as e:
             logging.error(f"KeyError for check_id {check_id} with job_id {job_id}: {e}")
-            update_check_status(check_id, 'error')
+            update_check_status(tenant_id, check_id, 'error')
             continue
     return _state_changed
 
@@ -180,22 +188,24 @@ def launch_report_html(result_id):
         logging.error(f"Error fetching HTML report for result_id {result_id}: {e}")
         return None
 
-def update_pending_results(user_id: int = None):    
-    check_ids = get_outdated_results(user_id)
+def update_pending_results(tenant_id: int):
+    check_ids = get_outdated_results(tenant_id)
 
     for check_id in check_ids:
-        check = get_check(check_id)
+        check = get_check(tenant_id, check_id)
+        if check is None:
+            raise RuntimeError("Tenant check disappeared during synchronization")
 
         job_id = check['result_id']   
 
         results_response = launch_check_results(job_id) #get_check_results(check_id)
 
+        if results_response is None:
+            raise RuntimeError("Provider results unavailable")
         results_data = results_response.json()
         # Save data to db
-        save_backgroundCheck_result(check_id, 
-                                doc=check['document'],
-                                hallazgos_altos=len(results_data['dict_hallazgos']['altos']) if 'dict_hallazgos' in results_data else 0,
-                                hallazgos_medios=len(results_data['dict_hallazgos']['medios']) if 'dict_hallazgos' in results_data else 0,
-                                hallazgos_bajos=len(results_data['dict_hallazgos']['bajos']) if 'dict_hallazgos' in results_data else 0,
-                                response_payload=results_data)
-    return results_data
+        save_backgroundCheck_result(tenant_id, check_id,
+                                altos=len(results_data['dict_hallazgos']['altos']) if 'dict_hallazgos' in results_data else 0,
+                                medios=len(results_data['dict_hallazgos']['medios']) if 'dict_hallazgos' in results_data else 0,
+                                bajos=len(results_data['dict_hallazgos']['bajos']) if 'dict_hallazgos' in results_data else 0,
+                                payload=results_data)
