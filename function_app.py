@@ -10,8 +10,9 @@ from auth import TenantContext, require_tenant
 from balance_queue import observe_balance, pending_for_tenant, process_queue
 from db_operations import (
     create_check, get_check, get_check_results, get_consumption, get_enabled_provider,
-    get_outdated_results, get_processing_status, get_providers, save_launch_outcome,
+    get_outdated_results, get_processing_status, get_providers, get_reference_users,
 )
+from launch_estimation import reserve_launch, reuse_window_hours
 from models import LaunchRequest
 from tusdatos_client import (
     LaunchOutcome, launch_report_html, launch_report_pdf, launch_verify,
@@ -63,7 +64,8 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
         return func.HttpResponse("Provider not enabled", status_code=403)
     try:
         validate_provider_configuration()
-    except RuntimeError:
+        reuse_window_hours()
+    except (RuntimeError, ValueError):
         logging.error("Provider configuration unavailable")
         return func.HttpResponse("Provider unavailable", status_code=503)
 
@@ -78,6 +80,7 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
         "pendiente_saldo": "Consulta pendiente por falta de saldo",
     }
     for index, check in enumerate(body.checks):
+        check = check.model_copy(update={"force": check.force is True})
         payload = check.model_dump(exclude_none=True)
         try:
             balance = observe_balance(provider["id"])
@@ -103,12 +106,13 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
                             "response": messages["pendiente_saldo"]})
             continue
         try:
-            outcome = launch_verify(check)
-        except Exception as exc:
-            logging.error("Provider launch outcome uncertain: %s", type(exc).__name__)
-            outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
-        try:
-            save_launch_outcome(tenant.tenant_id, check_id, outcome)
+            with reserve_launch(provider["id"], tenant.tenant_id, check_id, check) as reservation:
+                try:
+                    outcome = launch_verify(check)
+                except Exception as exc:
+                    logging.error("Provider launch outcome uncertain: %s", type(exc).__name__)
+                    outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+                reservation.finish(outcome)
         except Exception:
             logging.exception("Could not persist launch outcome for check %s", check_id)
             results.append({"id": check_id, "doc": check.doc, "status": "lanzamiento_incierto",
@@ -118,8 +122,10 @@ def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpRe
                             "unprocessed": len(body.checks) - index - 1}),
                 status_code=503, mimetype="application/json",
             )
+        rejection_messages = {"holder_restriction": "Consulta restringida por el titular",
+                              "validation": "Consulta rechazada por validacion"}
         results.append({"id": check_id, "doc": check.doc, "status": outcome.status,
-                        "response": messages[outcome.status]})
+                        "response": rejection_messages.get(outcome.rejection_reason, messages[outcome.status])})
 
     status = "partial" if any(item["status"] in {"error", "lanzamiento_incierto"} for item in results) else "success"
     return func.HttpResponse(json.dumps({"status": status, "request_ids": results}), mimetype="application/json")
@@ -134,6 +140,46 @@ def providers(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse
     except Exception:
         logging.exception("Tenant provider lookup failed")
         return func.HttpResponse("Provider lookup unavailable", status_code=503)
+
+
+@app.route(route="referenceUsers", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def referenceUsers(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        if set(req.params) - {"identity_kind", "search", "limit", "offset"}:
+            raise ValueError("Invalid filters")
+        kind = req.params.get("identity_kind")
+        search = req.params.get("search")
+        if kind is not None and kind not in {"external_id", "email", "legacy"}:
+            raise ValueError("Invalid identity kind")
+        if search is not None:
+            search = search.strip()
+            if not search or len(search) > 200:
+                raise ValueError("Invalid search")
+        limit = req.params.get("limit", "50")
+        offset = req.params.get("offset", "0")
+        if (not limit.isascii() or not limit.isdecimal() or len(limit) > 3
+                or not offset.isascii() or not offset.isdecimal() or len(offset) > 10):
+            raise ValueError("Invalid pagination")
+        limit, offset = int(limit), int(offset)
+        if not 1 <= limit <= 100 or offset > 2147483647:
+            raise ValueError("Invalid pagination")
+    except ValueError:
+        return func.HttpResponse("Invalid reference user filters", status_code=400)
+    try:
+        rows = get_reference_users(tenant.tenant_id, kind, search, limit, offset)
+        users = [
+            {"id": row["id"], "identity_kind": row["identity_kind"],
+             "identity_value": row["identity_value"], "created_at": row["created_at"].isoformat()}
+            for row in rows
+        ]
+        return func.HttpResponse(
+            json.dumps({"reference_users": users, "limit": limit, "offset": offset}),
+            mimetype="application/json",
+        )
+    except Exception:
+        logging.exception("Reference user lookup failed")
+        return func.HttpResponse("Reference users unavailable", status_code=503)
 
 
 def _utc_filter(value: str | None):
@@ -195,7 +241,7 @@ def backgroundCheckSyncStatus(req: func.HttpRequest, tenant: TenantContext) -> f
 
 
 @app.function_name(name="balance_queue")
-@app.timer_trigger(schedule=os.environ.get("BALANCE_QUEUE_SCHEDULE", "0 */5 * * * *"),
+@app.timer_trigger(schedule=os.environ.get("BALANCE_QUEUE_SCHEDULE", "0 0 * * * *"),
                    arg_name="timer", run_on_startup=False, use_monitor=True)
 def balance_queue(timer: func.TimerRequest) -> None:
     enabled = os.environ.get("BALANCE_QUEUE_ENABLED", "false").lower()

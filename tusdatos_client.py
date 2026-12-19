@@ -49,6 +49,8 @@ class LaunchOutcome:
     result_id: str | None
     http_code: int | None
     evidence: str
+    definitive_no_execution: bool = False
+    rejection_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,11 +105,13 @@ def _provider_id(value):
 
 
 def launch_verify(request_data: BackgroundCheckRequest) -> LaunchOutcome:
+    payload = request_data.model_dump(exclude_none=True)
+    payload["force"] = request_data.force is True
     try:
         response = requests.post(
             f"{TUSDATOS_API_BASE_URL}/launch",
             headers=get_headers(),
-            json=request_data.model_dump(exclude_none=True),
+            json=payload,
             timeout=(5, 30),
             allow_redirects=False,
         )
@@ -115,8 +119,7 @@ def launch_verify(request_data: BackgroundCheckRequest) -> LaunchOutcome:
         logging.warning("Provider launch outcome uncertain: %s", type(exc).__name__)
         return LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
 
-    evidence = response.text
-    if 200 <= response.status_code < 300:
+    if response.status_code == 200:
         try:
             data = response.json()
         except ValueError:
@@ -125,13 +128,27 @@ def launch_verify(request_data: BackgroundCheckRequest) -> LaunchOutcome:
             job_id = _provider_id(data.get("jobid"))
             result_id = _provider_id(data.get("id"))
             if job_id:
-                return LaunchOutcome("procesando", job_id, None, response.status_code, evidence)
+                return LaunchOutcome("procesando", job_id, None, response.status_code, "accepted_job")
             if result_id:
-                return LaunchOutcome("finalizado", None, result_id, response.status_code, evidence)
-        return LaunchOutcome("lanzamiento_incierto", None, None, response.status_code, evidence)
+                return LaunchOutcome("finalizado", None, result_id, response.status_code, "accepted_result")
+        return LaunchOutcome("lanzamiento_incierto", None, None, response.status_code, "invalid_success_response")
 
-    status = "error" if response.status_code in {400, 401, 403, 404, 405, 422} else "lanzamiento_incierto"
-    return LaunchOutcome(status, None, None, response.status_code, evidence)
+    if response.status_code in {403, 422}:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if (response.status_code == 403 and isinstance(data, dict)
+                and data.get("error") == "La consulta no se puede realizar por instruccion del titular de los datos."):
+            return LaunchOutcome("error", None, None, 403, "holder_restriction", True, "holder_restriction")
+        if response.status_code == 422 and isinstance(data, dict):
+            details = data.get("detail")
+            if (isinstance(details, list) and details
+                    and all(isinstance(item, dict) and isinstance(item.get("loc"), list)
+                            and isinstance(item.get("msg"), str) and isinstance(item.get("type"), str)
+                            for item in details)):
+                return LaunchOutcome("error", None, None, 422, "validation", True, "validation")
+    return LaunchOutcome("lanzamiento_incierto", None, None, response.status_code, "unconfirmed_http_response")
 
 
 def get_job_status(job_id):

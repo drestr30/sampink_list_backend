@@ -5,8 +5,24 @@ import os
 from pydantic import ValidationError
 
 from db_operations import connect_db
+from launch_estimation import reserve_launch, reuse_window_hours
 from models import BackgroundCheckRequest
 from tusdatos_client import BalanceError, LaunchOutcome, get_balance, launch_verify
+
+
+def _load_alert_threshold():
+    value = os.environ.get("TUSDATOS_LOW_BALANCE_THRESHOLD")
+    if value is None or not value.isascii() or not value.isdecimal():
+        logging.error("TUSDATOS_LOW_BALANCE_THRESHOLD is missing or invalid; balance alerts disabled")
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        logging.error("TUSDATOS_LOW_BALANCE_THRESHOLD is invalid; balance alerts disabled")
+        return None
+
+
+LOW_BALANCE_THRESHOLD = _load_alert_threshold()
 
 
 def _send_alert(provider: str, amount: int, threshold: int):
@@ -32,16 +48,18 @@ def _send_alert(provider: str, amount: int, threshold: int):
 
 
 def _update_alert(provider_id: int, amount: int):
+    threshold = LOW_BALANCE_THRESHOLD
+    if threshold is None:
+        return
     conn = connect_db()
     try:
         with conn:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT name, alert_threshold FROM public.ew_providers WHERE id=%s", (provider_id,))
+                cursor.execute("SELECT name, code FROM public.ew_providers WHERE id=%s", (provider_id,))
                 provider = cursor.fetchone()
                 if provider is None:
                     raise RuntimeError("Provider not found")
-                threshold = provider["alert_threshold"]
-                if threshold is None:
+                if provider["code"] != "tus-datos":
                     return
                 cursor.execute(
                     "INSERT INTO public.ew_alert_state(provider_id) VALUES (%s) ON CONFLICT DO NOTHING",
@@ -52,7 +70,7 @@ def _update_alert(provider_id: int, amount: int):
                     (provider_id,),
                 )
                 state = cursor.fetchone()
-                if amount >= threshold:
+                if amount > threshold:
                     cursor.execute(
                         "UPDATE public.ew_alert_state SET low=false, notified_at=NULL WHERE provider_id=%s",
                         (provider_id,),
@@ -138,6 +156,7 @@ def pending_for_tenant(tenant_id: int):
 
 
 def process_queue():
+    reuse_window_hours()
     conn = connect_db()
     try:
         with conn.cursor() as cursor:
@@ -194,16 +213,34 @@ def process_queue():
             except (ValueError, TypeError, ValidationError):
                 outcome = LaunchOutcome("error", None, None, None, "invalid stored payload")
             else:
+                check = check.model_copy(update={"force": check.force is True})
                 try:
-                    outcome = launch_verify(check)
+                    with conn:
+                        with conn.cursor() as cursor:
+                            cursor.execute(
+                                """UPDATE public.backgroundcheck_requests SET payload=%s
+                                   WHERE id=%s AND tenant_id=%s AND status='pendiente_saldo'""",
+                                (json.dumps(check.model_dump(exclude_none=True)),
+                                 row["request_id"], row["tenant_id"]),
+                            )
+                            if cursor.rowcount != 1:
+                                raise RuntimeError("Queued payload could not be persisted")
+                    with reserve_launch(row["provider_id"], row["tenant_id"], row["request_id"],
+                                        check, queued=True) as reservation:
+                        try:
+                            outcome = launch_verify(check)
+                        except Exception as exc:
+                            logging.error("Queued launch uncertain: %s", type(exc).__name__)
+                            outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+                        reservation.finish(outcome)
                 except Exception as exc:
-                    logging.error("Queued launch uncertain: %s", type(exc).__name__)
-                    outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+                    logging.error("Queued launch persistence failed: %s", type(exc).__name__)
+                continue
             with conn:
                 with conn.cursor() as cursor:
                     cursor.execute(
                         """UPDATE public.backgroundcheck_requests SET status=%s, jobid=%s, result_id=%s,
-                           response_code=%s, response_content=%s
+                           response_code=%s, response_content=%s, estimated_credits=0
                            WHERE id=%s AND tenant_id=%s AND status='pendiente_saldo'""",
                         (outcome.status, outcome.job_id, outcome.result_id, outcome.http_code,
                          outcome.evidence, row["request_id"], row["tenant_id"]),

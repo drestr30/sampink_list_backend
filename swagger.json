@@ -31,7 +31,7 @@
       },
       "ConsumptionGroup": {
         "type": "object",
-        "required": ["reference_user_id", "identity_kind", "identity_value", "provider", "consultas", "descontadas", "sin_descuento", "desconocidas"],
+        "required": ["reference_user_id", "identity_kind", "identity_value", "provider", "consultas", "descontadas", "sin_descuento", "desconocidas", "creditos_estimados", "estimadas_sin_descuento", "estimaciones_desconocidas"],
         "properties": {
           "reference_user_id": {"type": "integer"},
           "identity_kind": {"type": "string", "enum": ["external_id", "email", "legacy"]},
@@ -40,7 +40,10 @@
           "consultas": {"type": "integer", "minimum": 0},
           "descontadas": {"type": "integer", "minimum": 0},
           "sin_descuento": {"type": "integer", "minimum": 0},
-          "desconocidas": {"type": "integer", "minimum": 0}
+          "desconocidas": {"type": "integer", "minimum": 0},
+          "creditos_estimados": {"type": "integer", "minimum": 0},
+          "estimadas_sin_descuento": {"type": "integer", "minimum": 0},
+          "estimaciones_desconocidas": {"type": "integer", "minimum": 0}
         }
       },
       "ConsumptionResult": {
@@ -125,10 +128,56 @@
         }
       }
     },
+    "/api/referenceUsers": {
+      "get": {
+        "summary": "Listar actores de referencia del tenant autenticado",
+        "description": "Incluye actores sin consultas. Orden por ID; la busqueda es literal e insensible a mayusculas.",
+        "parameters": [
+          {"name": "identity_kind", "in": "query", "schema": {"type": "string", "enum": ["external_id", "email", "legacy"]}},
+          {"name": "search", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 200}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Pagina de actores del tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["reference_users", "limit", "offset"],
+                  "properties": {
+                    "reference_users": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["id", "identity_kind", "identity_value", "created_at"],
+                        "properties": {
+                          "id": {"type": "integer"},
+                          "identity_kind": {"type": "string", "enum": ["external_id", "email", "legacy"]},
+                          "identity_value": {"type": "string"},
+                          "created_at": {"type": "string", "format": "date-time"}
+                        }
+                      }
+                    },
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "Filtros invalidos o no admitidos"},
+          "401": {"description": "Clave invalida"},
+          "403": {"description": "Tenant deshabilitado"},
+          "503": {"description": "Listado no disponible"}
+        }
+      }
+    },
     "/api/consumption": {
       "get": {
         "summary": "Consumo agrupado por actor y proveedor del tenant",
-        "description": "from es inclusivo y to exclusivo. Las fechas deben incluir zona horaria. Los historicos se agrupan aparte e interpretan como UTC, sin modificar los valores originales. user_id filtra identidades externas y no vincula identidades legacy.",
+        "description": "from es inclusivo y to exclusivo. Las fechas deben incluir zona horaria. Los historicos se agrupan aparte e interpretan como UTC. Las metricas estimadas no son cargos confirmados; la cuenta puede tener consultas externas. user_id filtra identidades externas y no vincula identidades legacy.",
         "parameters": [
           {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}},
           {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}},

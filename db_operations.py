@@ -66,6 +66,25 @@ def get_enabled_provider(tenant_id: int, code: str):
         conn.close()
 
 
+def get_reference_users(tenant_id: int, identity_kind: str | None, search: str | None,
+                        limit: int, offset: int):
+    conn = connect_db()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """SELECT id, identity_kind, identity_value, created_at
+                   FROM public.ew_reference_users
+                   WHERE tenant_id = %s
+                     AND (%s::text IS NULL OR identity_kind = %s)
+                     AND (%s::text IS NULL OR position(lower(%s) in lower(identity_value)) > 0)
+                   ORDER BY id LIMIT %s OFFSET %s""",
+                (tenant_id, identity_kind, identity_kind, search, search, limit, offset),
+            )
+            return cursor.fetchall()
+    finally:
+        conn.close()
+
+
 def create_check(tenant_id: int, provider_id: int, identity_kind: str, identity_value: str, payload: dict,
                  pending_balance: bool = False):
     conn = connect_db()
@@ -135,7 +154,10 @@ def get_consumption(tenant_id: int, date_from, date_to, user_id, provider):
                           p.code AS provider, q.legacy, count(*) AS consultas,
                           count(*) FILTER (WHERE q.charged IS TRUE) AS descontadas,
                           count(*) FILTER (WHERE q.charged IS FALSE) AS sin_descuento,
-                          count(*) FILTER (WHERE q.charged IS NULL) AS desconocidas
+                          count(*) FILTER (WHERE q.charged IS NULL) AS desconocidas,
+                          count(*) FILTER (WHERE q.estimated_credits = 1) AS creditos_estimados,
+                          count(*) FILTER (WHERE q.estimated_credits = 0) AS estimadas_sin_descuento,
+                          count(*) FILTER (WHERE q.estimated_credits IS NULL) AS estimaciones_desconocidas
                    FROM public.backgroundcheck_requests q
                    JOIN public.ew_reference_users r
                      ON r.tenant_id = q.tenant_id AND r.id = q.reference_user_id

@@ -3,7 +3,7 @@ BEGIN;
 
 GRANT SELECT (id, code, name, active) ON public.ew_providers TO :"runtime_role";
 GRANT SELECT (tenant_id, provider_id, enabled) ON public.ew_tenant_providers TO :"runtime_role";
-GRANT SELECT (id, tenant_id, identity_kind, identity_value),
+GRANT SELECT (id, tenant_id, identity_kind, identity_value, created_at),
       INSERT (tenant_id, identity_kind, identity_value)
     ON public.ew_reference_users TO :"runtime_role";
 GRANT SELECT (reference_user_id, provider_id, requested_at, legacy, charged, timestamp),
