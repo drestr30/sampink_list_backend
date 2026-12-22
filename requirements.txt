@@ -7,3 +7,4 @@ requests>=2.31.0
 pydantic
 python-dotenv
 psycopg2-binary
+azure-communication-email>=1.0.0,<2
