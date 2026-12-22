@@ -1,392 +1,305 @@
-import azure.functions as func
-import logging
 import json
-from models import BackgroundCheckRequest
-import traceback
-from db_operations import (save_backgroundCheck_request, 
-                        get_user_info, 
-                        update_user_credits_counter, 
-                        get_user_checks, 
-                        get_processing_status, 
-                        get_check, get_check_results,
-                        save_backgroundCheck_result, 
-                        get_user_profile, 
-                        update_check_result_id, 
-                        get_outdated_results)
-from db_operations import create_user, get_user_id, get_user_password
+import logging
 import os
-from tusdatos_client import launch_verify, sync_pending_checks, update_pending_results, launch_report_html, launch_report_pdf
+from datetime import datetime, timezone
 
-logging.basicConfig(level=logging.INFO)
+import azure.functions as func
+from pydantic import ValidationError
+
+from auth import TenantContext, require_tenant
+from balance_queue import observe_balance, pending_for_tenant, process_queue
+from db_operations import (
+    create_check, get_check, get_check_results, get_consumption, get_enabled_provider,
+    get_outdated_results, get_processing_status, get_providers, get_reference_users,
+)
+from launch_estimation import reserve_launch, reuse_window_hours
+from models import LaunchRequest
+from tusdatos_client import (
+    LaunchOutcome, launch_report_html, launch_report_pdf, launch_verify,
+    sync_pending_checks, update_pending_results, validate_provider_configuration,
+)
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
+
 
 @app.function_name(name="swagger_json")
 @app.route(route="swagger.json", auth_level=func.AuthLevel.ANONYMOUS)
 def swagger_json(req: func.HttpRequest) -> func.HttpResponse:
     path = os.path.join(os.path.dirname(__file__), "swagger.json")
-    with open(path, "r") as f:
-        return func.HttpResponse(f.read(), mimetype="application/json")
-    
+    with open(path, encoding="utf-8") as file:
+        return func.HttpResponse(file.read(), mimetype="application/json")
+
+
 @app.function_name(name="swagger_ui")
 @app.route(route="docs", auth_level=func.AuthLevel.ANONYMOUS)
 def swagger_ui(req: func.HttpRequest) -> func.HttpResponse:
     path = os.path.join(os.path.dirname(__file__), "docs.html")
-    with open(path, "r") as f:
-        return func.HttpResponse(f.read(), mimetype="text/html")
+    with open(path, encoding="utf-8") as file:
+        return func.HttpResponse(file.read(), mimetype="text/html")
 
-@app.route(route="backgroundCheck", methods=["POST"])
-def backgroundCheck(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing consult request')
+
+def _check_id(req: func.HttpRequest):
+    value = req.route_params.get("check_id", "")
+    if not value.isascii() or not value.isdecimal() or len(value) > 10:
+        return None
+    result = int(value)
+    return result if 0 < result <= 2147483647 else None
+
+
+@app.route(route="backgroundCheck", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def backgroundCheck(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
     try:
-        req_body = req.get_json()['checks']
-        user_id = req.get_json()['user_id']
-        provider = req.get_json().get('provider', 'tus-datos')  # Optional provider parameter
-        if not req_body or not user_id:
-            return func.HttpResponse("User ID and checks are required", status_code=400)
-        
-        request_ids = []
-        current_user_credits, current_user_counter = get_user_info(user_id)
-        logging.info(f"User {user_id} has {current_user_credits} credits.")
-        # logging.info(f"User {user_id} TUSDATOS_API_USERNAME: {td_username}")
+        body = LaunchRequest.model_validate(req.get_json())
+    except (ValueError, ValidationError):
+        return func.HttpResponse("Invalid request", status_code=400)
 
-        for item in req_body:
-            if current_user_credits <= 0:
-                logging.warning(f"User {user_id} has insufficient credits to process further requests.")
-                break
-            current_user_credits = current_user_credits -1
-            current_user_counter = current_user_counter + 1
+    provider_code = body.provider.strip()
+    try:
+        provider = get_enabled_provider(tenant.tenant_id, provider_code)
+    except Exception:
+        logging.exception("Provider lookup failed")
+        return func.HttpResponse("Provider lookup unavailable", status_code=503)
+    if provider is None or provider_code != "tus-datos":
+        return func.HttpResponse("Provider not enabled", status_code=403)
+    try:
+        validate_provider_configuration()
+        reuse_window_hours()
+    except (RuntimeError, ValueError):
+        logging.error("Provider configuration unavailable")
+        return func.HttpResponse("Provider unavailable", status_code=503)
 
-            request_data = BackgroundCheckRequest(**item)
-            status_code, response_dict = launch_verify(request_data)
-            logging.info(f"Background check launched for document {request_data.doc} with status code {status_code}. Respose dict {response_dict}")
-
-            # Save the request to the database
-            request_id = save_backgroundCheck_request(userid=user_id,
-                                                        document=request_data.doc,
-                                                        typedoc=request_data.typedoc,
-                                                        payload=request_data.model_dump(),
-                                                        jobid=response_dict['jobid'],
-                                                        status=response_dict['status'],
-                                                        response_code=status_code,
-                                                        response_content=response_dict['response_data'])
-            if status_code == 200 and response_dict['id']:
-                update_check_result_id(request_id, response_dict['id'])
-                
-            request_ids.append({'id': request_id,'doc': request_data.doc,  'status': response_dict['status'], 'response': response_dict['response_data']})
-
-            # Update user credits in the database
-            update_user_credits_counter(user_id, current_user_credits, current_user_counter)
-
-        if not request_ids:
+    identity_kind = "external_id" if body.user_id is not None else "email"
+    identity_value = str(body.user_id if body.user_id is not None else body.email).strip()
+    results = []
+    messages = {
+        "procesando": "Consulta aceptada",
+        "finalizado": "Consulta finalizada",
+        "error": "Consulta rechazada",
+        "lanzamiento_incierto": "Lanzamiento incierto; no relanzar automaticamente",
+        "pendiente_saldo": "Consulta pendiente por falta de saldo",
+    }
+    for index, check in enumerate(body.checks):
+        check = check.model_copy(update={"force": check.force is True})
+        payload = check.model_dump(exclude_none=True)
+        try:
+            balance = observe_balance(provider["id"])
+        except Exception:
+            logging.exception("Balance lookup unavailable")
             return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'No requests processed due to insufficient credits'}),
-                status_code=400, mimetype="application/json"
+                json.dumps({"status": "partial" if results else "failed", "request_ids": results,
+                            "unprocessed": len(body.checks) - index}),
+                status_code=503, mimetype="application/json",
             )
+        try:
+            check_id = create_check(tenant.tenant_id, provider["id"], identity_kind, identity_value, payload,
+                                    pending_balance=balance.amount == 0)
+        except Exception:
+            logging.exception("Could not persist check before launch")
+            return func.HttpResponse(
+                json.dumps({"status": "partial" if results else "failed", "request_ids": results,
+                            "unprocessed": len(body.checks) - index}),
+                status_code=503, mimetype="application/json",
+            )
+        if balance.amount == 0:
+            results.append({"id": check_id, "doc": check.doc, "status": "pendiente_saldo",
+                            "response": messages["pendiente_saldo"]})
+            continue
+        try:
+            with reserve_launch(provider["id"], tenant.tenant_id, check_id, check) as reservation:
+                try:
+                    outcome = launch_verify(check)
+                except Exception as exc:
+                    logging.error("Provider launch outcome uncertain: %s", type(exc).__name__)
+                    outcome = LaunchOutcome("lanzamiento_incierto", None, None, None, type(exc).__name__)
+                reservation.finish(outcome)
+        except Exception:
+            logging.exception("Could not persist launch outcome for check %s", check_id)
+            results.append({"id": check_id, "doc": check.doc, "status": "lanzamiento_incierto",
+                            "response": messages["lanzamiento_incierto"]})
+            return func.HttpResponse(
+                json.dumps({"status": "partial", "request_ids": results,
+                            "unprocessed": len(body.checks) - index - 1}),
+                status_code=503, mimetype="application/json",
+            )
+        rejection_messages = {"holder_restriction": "Consulta restringida por el titular",
+                              "validation": "Consulta rechazada por validacion"}
+        results.append({"id": check_id, "doc": check.doc, "status": outcome.status,
+                        "response": rejection_messages.get(outcome.rejection_reason, messages[outcome.status])})
 
+    status = "partial" if any(item["status"] in {"error", "lanzamiento_incierto"} for item in results) else "success"
+    return func.HttpResponse(json.dumps({"status": status, "request_ids": results}), mimetype="application/json")
+
+
+@app.route(route="providers", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def providers(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        rows = get_providers(tenant.tenant_id)
+        return func.HttpResponse(json.dumps({"providers": [dict(row) for row in rows]}), mimetype="application/json")
+    except Exception:
+        logging.exception("Tenant provider lookup failed")
+        return func.HttpResponse("Provider lookup unavailable", status_code=503)
+
+
+@app.route(route="referenceUsers", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def referenceUsers(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        if set(req.params) - {"identity_kind", "search", "limit", "offset"}:
+            raise ValueError("Invalid filters")
+        kind = req.params.get("identity_kind")
+        search = req.params.get("search")
+        if kind is not None and kind not in {"external_id", "email", "legacy"}:
+            raise ValueError("Invalid identity kind")
+        if search is not None:
+            search = search.strip()
+            if not search or len(search) > 200:
+                raise ValueError("Invalid search")
+        limit = req.params.get("limit", "50")
+        offset = req.params.get("offset", "0")
+        if (not limit.isascii() or not limit.isdecimal() or len(limit) > 3
+                or not offset.isascii() or not offset.isdecimal() or len(offset) > 10):
+            raise ValueError("Invalid pagination")
+        limit, offset = int(limit), int(offset)
+        if not 1 <= limit <= 100 or offset > 2147483647:
+            raise ValueError("Invalid pagination")
+    except ValueError:
+        return func.HttpResponse("Invalid reference user filters", status_code=400)
+    try:
+        rows = get_reference_users(tenant.tenant_id, kind, search, limit, offset)
+        users = [
+            {"id": row["id"], "identity_kind": row["identity_kind"],
+             "identity_value": row["identity_value"], "created_at": row["created_at"].isoformat()}
+            for row in rows
+        ]
         return func.HttpResponse(
-            json.dumps({'status': 'success', 'request_ids': request_ids}),
-            status_code=200, mimetype="application/json"
+            json.dumps({"reference_users": users, "limit": limit, "offset": offset}),
+            mimetype="application/json",
         )
+    except Exception:
+        logging.exception("Reference user lookup failed")
+        return func.HttpResponse("Reference users unavailable", status_code=503)
 
-    except Exception as e:
-        logging.error(traceback.format_exc())
-        logging.error(f"Error in consult endpoint: {str(e)}")
-        return func.HttpResponse(
-            json.dumps({"error": f"Internal server error {str(e)}"}), 
-            status_code=500, mimetype="application/json"
+
+def _utc_filter(value: str | None):
+    if value is None:
+        return None
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("Timezone is required")
+    return result.astimezone(timezone.utc)
+
+
+@app.route(route="consumption", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def consumption(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    try:
+        date_from = _utc_filter(req.params.get("from"))
+        date_to = _utc_filter(req.params.get("to"))
+        user_id = req.params.get("user_id")
+        provider = req.params.get("provider")
+        if (date_from and date_to and date_from >= date_to) or (
+            user_id is not None and not user_id.strip()
+        ) or (provider is not None and not provider.strip()):
+            raise ValueError("Invalid filters")
+    except ValueError:
+        return func.HttpResponse("Invalid consumption filters", status_code=400)
+    try:
+        rows = get_consumption(
+            tenant.tenant_id, date_from, date_to,
+            user_id.strip() if user_id is not None else None,
+            provider.strip() if provider is not None else None,
         )
+        result = {"current": [], "historical": [], "historical_timezone_assumption": "UTC"}
+        for row in rows:
+            entry = dict(row)
+            historical = entry.pop("legacy")
+            result["historical" if historical else "current"].append(entry)
+        return func.HttpResponse(json.dumps(result), mimetype="application/json")
+    except Exception:
+        logging.exception("Tenant consumption lookup failed")
+        return func.HttpResponse("Consumption unavailable", status_code=503)
 
-# Deprecated endpoint
-# @app.route(route="getUserChecks/{user_id}", methods=["GET"])
-# def getUserChecks(req: func.HttpRequest) -> func.HttpResponse:
-#     logging.info('Processing getUserChecks request')
 
-#     try:
-#         user_id = req.route_params.get('user_id')
-#         if not user_id:
-#             return func.HttpResponse("User ID is required", status_code=400)
-        
-#         # _, _, td_username, td_password = get_user_info(user_id)
-
-#         # if td_username and td_password:
-#         #     os.environ["TUSDATOS_API_USERNAME"] = td_username
-#         #     os.environ["TUSDATOS_API_PASSWORD"] = td_password
-        
-#         # Step 1: Check the status of the background check
-#         checks_list = get_user_checks(user_id)
-#         logging.info(f"User {user_id} has {len(checks_list)} checks.")
-
-#         if not checks_list:
-#             return func.HttpResponse(
-#                 json.dumps({'status': 'success', 'message': 'No checks found'}),
-#                 status_code=200, mimetype="application/json"
-#             )
-
-#         return func.HttpResponse(
-#                 json.dumps({'status': 'success', 'checks': checks_list}),
-#                 status_code=200, mimetype="application/json"
-#             )
-
-#     except Exception as e:
-#         logging.error(traceback.format_exc())
-#         logging.error(f"Error in getUserChecks endpoint: {str(e)}")
-#         return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-
-@app.route(route="backgroundCheckSyncStatus/{user_id}", methods=["GET"])
-def backgroundCheckSyncStatus(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing userIsProcessing request')
-
+@app.route(route="backgroundCheckSyncStatus", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def backgroundCheckSyncStatus(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
     try:
-        user_id = req.route_params.get('user_id', None)
-        if int(user_id) == 0:  #this is a trick for integration with SSC
-            user_id = None
-
-        # if not user_id:
-        #     # return func.HttpResponse("User ID is required", status_code=400)
-        
-        # Step 1: Check the status of the background check
-        needs_sync = get_processing_status(user_id)
-        _state_changed = False
-        logging.info(f"User {user_id} is processing: {needs_sync}")    
-        if needs_sync:
-            _state_changed = sync_pending_checks(user_id)
-        if _state_changed or any(get_outdated_results(user_id)):
-            update_pending_results(user_id)
-
+        needs_sync = get_processing_status(tenant.tenant_id)
+        changed = sync_pending_checks(tenant.tenant_id) if needs_sync else False
+        if changed or get_outdated_results(tenant.tenant_id):
+            update_pending_results(tenant.tenant_id)
         return func.HttpResponse(
-                json.dumps({'status': 'success', 'processing': needs_sync}),
-                status_code=200, mimetype="application/json"
-            )
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in userIsProcessing endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-
-@app.route(route="backgroundCheckResults/{check_id}", methods=["GET"])
-def backgroundCheckResults(req: func.HttpRequest) -> func.HttpResponse:
-        
-    try: 
-        check_id = req.route_params.get('check_id')
-        logging.info(f"Processing backgroundCheckResults request for check_id: {check_id}")
-        if not check_id:
-            return func.HttpResponse("check_id is required", status_code=400)
-        check_results = get_check_results(check_id)
-
-        if not check_results:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'No results found for the given check_id'}),
-                status_code=404, mimetype="application/json"
-            )
-
-        results_data = check_results['response_payload']
-
-        return func.HttpResponse(
-            results_data,
-            status_code=200, mimetype="application/json"
+            json.dumps({"status": "success", "processing": needs_sync,
+                        "pending_balance": pending_for_tenant(tenant.tenant_id)}),
+            mimetype="application/json",
         )
-        
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in backgroundCheckResults endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
+    except Exception:
+        logging.exception("Tenant synchronization failed")
+        return func.HttpResponse("Synchronization unavailable", status_code=503)
 
-@app.route(route="getCheckReport_pdf/{check_id}", methods=["GET"])
-def getCheckReport_pdf(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing getCheckReport request')
 
+@app.function_name(name="balance_queue")
+@app.timer_trigger(schedule=os.environ.get("BALANCE_QUEUE_SCHEDULE", "0 0 * * * *"),
+                   arg_name="timer", run_on_startup=False, use_monitor=True)
+def balance_queue(timer: func.TimerRequest) -> None:
+    enabled = os.environ.get("BALANCE_QUEUE_ENABLED", "false").lower()
+    if enabled != "true":
+        if enabled != "false":
+            logging.error("Invalid BALANCE_QUEUE_ENABLED setting")
+        return
     try:
-        check_id = req.route_params.get('check_id')
-        if not check_id:
-            return func.HttpResponse("Check ID is required", status_code=400)
-        
-        # Step 1: Check the status of the background check
-        check = get_check(check_id)
-        logging.info(f"Check {check_id} found: {check is not None}")
+        process_queue()
+    except Exception:
+        logging.exception("Balance queue processing failed")
 
-        if not check:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'No check found for the given check_id'}),
-                status_code=404, mimetype="application/json"
-            )
-        
-        result_id = check.get('result_id')
-        status = check.get('status')
 
-        if status != 'finalizado' or not result_id:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'Check is not yet finalized or result ID is missing'}),
-                status_code=400, mimetype="application/json"
-            )
-        type_doc = check.get('typedoc')
-        logging.info(f"Launching PDF report for check_id {check_id} with result_id {result_id} and type_doc {type_doc}")
-        pdf_report_response = launch_report_pdf(result_id, type_doc)
-        
-        return func.HttpResponse(
-                        pdf_report_response.content,
-                        status_code=200, mimetype="application/pdf"
-            )
-
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in getCheckReport endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-    
-@app.route(route="getCheckReport_html/{check_id}", methods=["GET"])
-def getCheckReport_html(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing getCheckReport request')
-
+@app.route(route="backgroundCheckResults/{check_id}", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def backgroundCheckResults(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    check_id = _check_id(req)
+    if check_id is None:
+        return func.HttpResponse("Invalid check ID", status_code=400)
     try:
-        check_id = req.route_params.get('check_id')
-        if not check_id:
-            return func.HttpResponse("Check ID is required", status_code=400)
-        
-        # Step 1: Check the status of the background check
-        check = get_check(check_id)
-        logging.info(f"Check {check_id} found: {check is not None}")
+        result = get_check_results(tenant.tenant_id, check_id)
+        if result is None:
+            return func.HttpResponse("Check or result not found", status_code=404)
+        return func.HttpResponse(result["response_payload"], mimetype="application/json")
+    except Exception:
+        logging.exception("Tenant result lookup failed")
+        return func.HttpResponse("Results unavailable", status_code=503)
 
-        if not check:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'No check found for the given check_id'}),
-                status_code=404, mimetype="application/json"
-            )
-        
-        result_id = check.get('result_id')
-        status = check.get('status')
 
-        if status != 'finalizado' or not result_id:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'Check is not yet finalized or result ID is missing'}),
-                status_code=400, mimetype="application/json"
-            )
-        
-        html_report_response = launch_report_html(result_id)
-        
-        return func.HttpResponse(
-                        html_report_response.content,
-                        status_code=200, mimetype="text/html"
-            )
-
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in getCheckReport endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-    
-@app.route(route="registerUser", methods=["POST"])
-def registerUser(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing registerUser request')
+def _report(req: func.HttpRequest, tenant: TenantContext, pdf: bool) -> func.HttpResponse:
+    check_id = _check_id(req)
+    if check_id is None:
+        return func.HttpResponse("Invalid check ID", status_code=400)
     try:
-        req_body = req.get_json()
-        if not req_body or 'username' not in req_body:
-            return func.HttpResponse("Username is required", status_code=400)
-
-        username = req_body['username']
-        password = req_body.get('password')
-        credits = int(req_body.get('credits', 0))
-        user_id = get_user_id(username)
-
-        if user_id:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'User already exists', 'user_id': user_id}),
-                status_code=400, mimetype="application/json"
-            )
-
-        # Hash the password securely (users created by SSC have no password, API only)
-        hashed_password = generate_password_hash(password) if password else None
-
-        # Create a new user with the hashed password and initial credits
-        user_id = create_user(username, hashed_password, credits)
-        if not user_id:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'Failed to create user'}),
-                status_code=500, mimetype="application/json"
-            )
-
-        return func.HttpResponse(
-            json.dumps({'status': 'success', 'user_id': user_id}),
-            status_code=200, mimetype="application/json"
+        check = get_check(tenant.tenant_id, check_id)
+        if check is None:
+            return func.HttpResponse("Check not found", status_code=404)
+        if check["status"] != "finalizado" or not check["result_id"]:
+            return func.HttpResponse("Check is not finalized", status_code=400)
+        response = (
+            launch_report_pdf(check["result_id"], check["typedoc"])
+            if pdf else launch_report_html(check["result_id"])
         )
-
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in registerUser endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-
-@app.route(route="login", methods=["POST"])
-def login(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing login request')
-    try:
-        req_body = req.get_json()
-        if not req_body or 'username' not in req_body or 'password' not in req_body:
-            return func.HttpResponse("Username and password are required", status_code=400)
-
-        username = req_body['username']
-        password = req_body['password']
-        user_id = get_user_id(username)
-
-        if not user_id:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'Invalid username or password'}),
-                status_code=401, mimetype="application/json"
-            )
-
-        # Retrieve the stored hashed password for the user
-        stored_hashed_password = get_user_password(user_id)  # Implement this function to fetch the hashed password
-
-        # Validate the provided password against the stored hash
-        if not check_password_hash(password, stored_hashed_password):
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'Invalid username or password'}),
-                status_code=401, mimetype="application/json"
-            )
-
-        return func.HttpResponse(
-            json.dumps({'status': 'success', 'user_id': user_id}),
-            status_code=200, mimetype="application/json"
-        )
-
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in login endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
-    
-@app.route(route="getUserInfo/{user_id}", methods=["GET"])
-def getUserInfo(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Processing getUserCredits request')
-
-    try:
-        user_id = req.route_params.get('user_id')
-        if not user_id:
-            return func.HttpResponse("User ID is required", status_code=400)
-        
-        # Step 1: Check the status of the background check
-        prof = get_user_profile(user_id)
-
-        if prof is None:
-            return func.HttpResponse(
-                json.dumps({'status': 'failed', 'message': 'No credits found for the given user_id'}),
-                status_code=404, mimetype="application/json"
-            )
-
-        return func.HttpResponse(
-                json.dumps({'status': 'success', 'credits': prof['credits'], 'username': prof['username']}),
-                status_code=200, mimetype="application/json"
-            )
-
-    except Exception as e:
-        logging.error(traceback.format_exc())   
-        logging.error(f"Error in getUserCredits endpoint: {str(e)}")
-        return func.HttpResponse(f"Internal server error : {str(e)}", status_code=500)
+        if response is None:
+            return func.HttpResponse("Report unavailable", status_code=503)
+        return func.HttpResponse(response.content, mimetype="application/pdf" if pdf else "text/html")
+    except Exception:
+        logging.exception("Tenant report lookup failed")
+        return func.HttpResponse("Report unavailable", status_code=503)
 
 
-import hashlib
-def check_password_hash(password, hashed_password):
-    # Hash the provided password using SHA-256
-    hashed_input_password = hashlib.sha256(password.encode()).hexdigest()
+@app.route(route="getCheckReport_pdf/{check_id}", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def getCheckReport_pdf(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    return _report(req, tenant, pdf=True)
 
-    # Compare the hashed input password with the stored hashed password
-    return hashed_input_password == hashed_password
 
-def generate_password_hash(password):
-    # Hash the password using SHA-256
-    return hashlib.sha256(password .encode()).hexdigest()   
+@app.route(route="getCheckReport_html/{check_id}", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_tenant
+def getCheckReport_html(req: func.HttpRequest, tenant: TenantContext) -> func.HttpResponse:
+    return _report(req, tenant, pdf=False)
