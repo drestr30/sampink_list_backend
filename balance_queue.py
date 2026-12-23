@@ -26,13 +26,15 @@ LOW_BALANCE_THRESHOLD = _load_alert_threshold()
 
 
 def _send_alert(provider: str, amount: int, threshold: int):
-    from azure.communication.email import EmailClient
-
     connection = os.environ.get("ACS_EMAIL_CONNECTION_STRING")
     sender = os.environ.get("ACS_EMAIL_SENDER")
     recipient = os.environ.get("ACS_EMAIL_RECIPIENT")
-    if not all((connection, sender, recipient)):
-        raise RuntimeError("ACS email configuration is incomplete")
+    if not all(value and value.strip() for value in (connection, sender, recipient)):
+        logging.warning("ACS email configuration is incomplete; balance alert skipped")
+        return False
+
+    from azure.communication.email import EmailClient
+
     client = EmailClient.from_connection_string(connection)
     poller = client.begin_send({
         "senderAddress": sender,
@@ -45,6 +47,7 @@ def _send_alert(provider: str, amount: int, threshold: int):
     result = poller.result()
     if result.get("status") != "Succeeded":
         raise RuntimeError("ACS did not accept the email")
+    return True
 
 
 def _update_alert(provider_id: int, amount: int):
@@ -83,14 +86,15 @@ def _update_alert(provider_id: int, amount: int):
                         )
                     if not state["low"] or state["notified_at"] is None:
                         try:
-                            _send_alert(provider["name"], amount, threshold)
+                            sent = _send_alert(provider["name"], amount, threshold)
                         except Exception as exc:
                             logging.error("Balance alert failed: %s", type(exc).__name__)
                         else:
-                            cursor.execute(
-                                "UPDATE public.ew_alert_state SET notified_at=now() WHERE provider_id=%s",
-                                (provider_id,),
-                            )
+                            if sent:
+                                cursor.execute(
+                                    "UPDATE public.ew_alert_state SET notified_at=now() WHERE provider_id=%s",
+                                    (provider_id,),
+                                )
     finally:
         conn.close()
 
