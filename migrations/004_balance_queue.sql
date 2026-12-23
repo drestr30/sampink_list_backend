@@ -27,4 +27,7 @@ CREATE TABLE public.ew_pending_balance (
  state text NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting','sending','uncertain'))
 );
 CREATE INDEX ew_pending_balance_due ON public.ew_pending_balance(next_attempt_at) WHERE state = 'waiting';
+
+INSERT INTO public.ew_schema_migrations (name) VALUES ('004_balance_queue.sql');
+
 COMMIT;
