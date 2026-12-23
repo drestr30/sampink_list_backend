@@ -1,6 +1,11 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
+CREATE TABLE public.ew_schema_migrations (
+    name text PRIMARY KEY,
+    applied_at timestamptz DEFAULT now()
+);
+
 CREATE TABLE public.ew_tenants(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text UNIQUE NOT NULL, name text NOT NULL, active boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now());
 INSERT INTO public.ew_tenants(code,name,active) VALUES ('sampi','Sampi',true),('veltia','Veltia',false),('stablix','Stablix',false);
 CREATE TABLE public.ew_providers(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text UNIQUE NOT NULL, name text NOT NULL, active boolean NOT NULL DEFAULT true, alert_threshold integer CHECK(alert_threshold>=0));
@@ -12,5 +17,7 @@ CREATE TABLE public.ew_legacy_mapping(legacy_user_id integer PRIMARY KEY REFEREN
 ALTER TABLE public.backgroundcheck_requests ADD COLUMN tenant_id bigint, ADD COLUMN reference_user_id bigint, ADD COLUMN provider_id bigint, ADD COLUMN requested_at timestamptz, ADD COLUMN charged boolean, ADD COLUMN charge_evidence text, ADD COLUMN legacy boolean NOT NULL DEFAULT false, ALTER COLUMN jobid DROP NOT NULL;
 ALTER TABLE public.backgroundcheck_requests ADD FOREIGN KEY(tenant_id,reference_user_id) REFERENCES public.ew_reference_users(tenant_id,id), ADD FOREIGN KEY(tenant_id,provider_id) REFERENCES public.ew_tenant_providers(tenant_id,provider_id);
 ALTER TABLE public.backgroundcheck_results ALTER COLUMN jobid DROP NOT NULL;
+
+INSERT INTO public.ew_schema_migrations (name) VALUES ('001_model.sql');
 
 COMMIT;

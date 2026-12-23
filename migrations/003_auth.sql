@@ -9,4 +9,6 @@ CREATE TABLE public.ew_api_keys (
     revoked_at timestamptz
 );
 
+INSERT INTO public.ew_schema_migrations (name) VALUES ('003_auth.sql');
+
 COMMIT;

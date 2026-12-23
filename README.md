@@ -20,6 +20,30 @@ Para conciliación global, un operador autorizado con permisos de lectura admini
 
 Configurar las variables de [.env.example](.env.example). La conexión PostgreSQL exige SSL por defecto; `PGSSLMODE=disable` es una excepción explícita solo para pruebas locales. Ejecutar las migraciones manualmente en orden, con respaldo probado y escritores detenidos; la fase 2 añade [003_auth.sql](migrations/003_auth.sql).
 
+La primera migración crea `public.ew_schema_migrations` y cada archivo registra su nombre dentro de la misma transacción que sus cambios. Consultar el historial antes de ejecutar migraciones:
+
+```sql
+SELECT name, applied_at FROM public.ew_schema_migrations ORDER BY name;
+```
+
+La tabla no ejecuta ni omite migraciones automáticamente; no volver a ejecutar archivos registrados. Ante un error, detenerse e investigarlo. Los scripts de permisos se ejecutan por separado y no aparecen en este historial.
+
+Si una base ya tenía migraciones aplicadas antes de contar con esta tabla, no volver a ejecutar `001_model.sql`. Con escritores detenidos y después de verificar manualmente qué migraciones se aplicaron por completo, un administrador debe crear la tabla y registrar **solo** las migraciones verificadas. Por ejemplo, si se verificaron únicamente las dos primeras:
+
+```sql
+BEGIN;
+CREATE TABLE public.ew_schema_migrations (
+    name text PRIMARY KEY,
+    applied_at timestamptz DEFAULT now()
+);
+INSERT INTO public.ew_schema_migrations (name, applied_at) VALUES
+    ('001_model.sql', NULL),
+    ('002_history.sql', NULL);
+COMMIT;
+```
+
+El ejemplo solo se usa si la tabla aún no existe; adaptar la lista a la evidencia de esa base. `NULL` significa que se desconoce la fecha real de aplicación. Luego ejecutar en orden las migraciones pendientes, deteniéndose ante cualquier error.
+
 Un administrador debe aplicar los permisos adicionales de [grant_phase3_runtime.sql](scripts/grant_phase3_runtime.sql) al rol runtime: `psql -X -v ON_ERROR_STOP=1 -v runtime_role=NOMBRE -f scripts\grant_phase3_runtime.sql`. Si ya se aplicó una versión anterior, volver a aplicar el script para otorgar lectura de `created_at` al listado. Configurar explícitamente las credenciales de TusDatos antes de lanzar consultas.
 
 Para fase 4, aplicar [004_balance_queue.sql](migrations/004_balance_queue.sql) y después [grant_phase4_runtime.sql](scripts/grant_phase4_runtime.sql) con el mismo rol. Configurar `BALANCE_QUEUE_SCHEDULE` en el entorno del host (por defecto `0 0 * * * *`, cada hora), `AzureWebJobsStorage`, `BALANCE_QUEUE_ENABLED=false` y `AzureWebJobs.balance_queue.Disabled=true` hasta completar la configuración y las pruebas. Para habilitar, cambiar a `BALANCE_QUEUE_ENABLED=true` y `AzureWebJobs.balance_queue.Disabled=false`. La frecuencia del timer solo comprueba vencimientos, no acorta las 24 horas. Una configuración explícita de `BALANCE_QUEUE_SCHEDULE` prevalece sobre el valor por defecto.

@@ -18,4 +18,6 @@ CREATE TABLE public.ew_reuse_windows (
     CHECK (window_start_earliest <= window_start_latest)
 );
 
+INSERT INTO public.ew_schema_migrations (name) VALUES ('005_estimated_consumption.sql');
+
 COMMIT;

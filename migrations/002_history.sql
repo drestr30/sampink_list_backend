@@ -33,4 +33,6 @@ DO $$ BEGIN
 IF EXISTS(SELECT 1 FROM public.backgroundcheck_requests q WHERE status='finalizado' AND (nullif(trim(result_id),'') IS NULL OR NOT EXISTS(SELECT 1 FROM public.backgroundcheck_results b WHERE b.checkid=q.id))) THEN RAISE EXCEPTION 'Historial incompleto'; END IF;
 END $$;
 
+INSERT INTO public.ew_schema_migrations (name) VALUES ('002_history.sql');
+
 COMMIT;
