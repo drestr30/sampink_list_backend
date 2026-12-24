@@ -1,7 +1,9 @@
 <!DOCTYPE html>
-<html>
+<html lang="es">
   <head>
-    <title>Swagger UI</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Entity Watcher | Guía de integración para tenants</title>
     <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist/swagger-ui.css" />
   </head>
   <body>
@@ -9,8 +11,12 @@
     <script src="https://unpkg.com/swagger-ui-dist/swagger-ui-bundle.js"></script>
     <script>
       SwaggerUIBundle({
-        url: "/api/swagger.json",
-        dom_id: "#swagger-ui"
+        url: "./swagger.json",
+        dom_id: "#swagger-ui",
+        deepLinking: true,
+        persistAuthorization: false,
+        validatorUrl: null,
+        supportedSubmitMethods: ["get"]
       });
     </script>
   </body>

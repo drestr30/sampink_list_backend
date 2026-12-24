@@ -114,6 +114,7 @@ def _observe_balance_locked(provider_id: int):
     try:
         balance = get_balance()
     except BalanceError as exc:
+        logging.warning("Provider balance lookup failed: reason=%s http_code=%s", exc, exc.http_code)
         conn = connect_db()
         try:
             with conn:
