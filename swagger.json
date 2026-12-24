@@ -1,49 +1,80 @@
 {
   "openapi": "3.0.1",
   "info": {
-    "title": "Entity Watcher API",
+    "title": "Entity Watcher | API para tenants",
     "version": "2.0.0",
-    "description": "Consultas por tenant. Las fechas historicas se interpretan como UTC por decision operativa pendiente de confirmacion."
+    "description": "## Guía de integración\n\nEsta API permite lanzar consultas de antecedentes, recuperar sus resultados y revisar el consumo de tu organización. Comparte la URL de este Swagger con el equipo integrador y entrega la clave del entorno por un canal seguro separado.\n\n### 1. Conecta tu backend\n\nEnvía `X-API-Key: <TU_API_KEY>` en cada petición. La clave identifica al tenant: no envíes un `tenant_id`. Usa HTTPS fuera de local y guarda la clave en tu backend, no en aplicaciones públicas, URLs ni logs. Para verificar acceso aquí, usa **Authorize** y ejecuta `GET /api/providers`: debe aparecer `tus-datos` si está habilitado. Un `200` con `providers: []` indica que la clave funciona, pero no hay proveedores activos habilitados.\n\n### 2. Lanza y guarda los IDs\n\nLlama a `POST /api/backgroundCheck` con `Content-Type: application/json`, el proveedor, un actor de referencia (`user_id` o `email`) y los documentos a consultar. Usa únicamente datos autorizados. Los ejemplos son ilustrativos; el POST no se ejecuta desde Swagger porque puede generar cargos reales. Guarda cada `request_ids[].id` y su estado, incluso si la respuesta es parcial o HTTP `503`. Ese ID interno se usa para los resultados y reportes.\n\n### 3. Sincroniza y recupera los resultados\n\nPara consultas en procesamiento, llama a `GET /api/backgroundCheckSyncStatus` con pausas entre intentos y luego consulta `GET /api/backgroundCheckResults/{check_id}` por cada ID. `processing` es una señal global del tenant tomada antes de sincronizar, no un estado individual. Un `404` en un ID conocido puede significar que el resultado aún no está guardado. Limita los reintentos; no relances el POST para resolver un `404`. Usa las rutas PDF o HTML cuando la consulta esté finalizada.\n\n### 4. Maneja excepciones sin duplicar consultas\n\n- **`pendiente_saldo`:** conserva el ID. Si la cola está habilitada, la primera revisión es una vez transcurridas al menos 24 horas. No vuelvas a lanzar la consulta.\n- **`lanzamiento_incierto` o POST sin respuesta:** no hay garantía de que el proveedor no lo haya procesado. No reenvíes automáticamente; contacta a soporte con los IDs que tengas, sin enviar claves ni documentos completos.\n- **Respuesta parcial:** separa los elementos devueltos de los que el servidor marcó como `unprocessed`. No reenvíes el lote completo; solo considera reenviar los elementos confirmados como no procesados cuando el servicio se recupere.\n\n### 5. Revisa actores y consumo\n\nUsa `GET /api/referenceUsers` para listar los actores y `GET /api/consumption` para revisar el volumen por actor y proveedor. Los créditos estimados no son cargos confirmados ni equivalen al saldo del plan."
   },
+  "servers": [{"url": "/", "description": "Mismo entorno que sirve esta documentación"}],
+  "tags": [
+    {"name": "1. Acceso", "description": "Verifica la clave y los proveedores asignados a tu organización."},
+    {"name": "2. Consultas", "description": "Lanza consultas y sincroniza el procesamiento de tu tenant."},
+    {"name": "3. Resultados y reportes", "description": "Recupera resultados y reportes usando el ID interno de la consulta."},
+    {"name": "4. Actores y consumo", "description": "Identifica quién originó las consultas y revisa el consumo de tu organización."}
+  ],
   "components": {
     "securitySchemes": {
-      "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+      "apiKey": {
+        "type": "apiKey", "in": "header", "name": "X-API-Key",
+        "description": "Clave entregada para tu tenant y entorno. Introdúcela completa, sin comillas ni prefijo `Bearer`."
+      }
+    },
+    "responses": {
+      "InvalidKey": {
+        "description": "Falta la clave o es inválida o revocada. Corrige la credencial antes de reintentar.",
+        "content": {"text/plain": {"schema": {"type": "string"}, "example": "Invalid API key"}}
+      },
+      "TenantDisabled": {
+        "description": "La clave es válida, pero el tenant está deshabilitado. Contacta a soporte.",
+        "content": {"text/plain": {"schema": {"type": "string"}, "example": "Tenant disabled"}}
+      },
+      "ReportNotReady": {
+        "description": "El ID no es válido o la consulta todavía no está finalizada con un resultado disponible. Corrige el ID o vuelve a sincronizar antes de reintentar.",
+        "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+          "idInvalido": {"value": "Invalid check ID"},
+          "noFinalizada": {"value": "Check is not finalized"}
+        }}}
+      },
+      "CheckNotFound": {
+        "description": "No se encontró la consulta en tu tenant. Comprueba que estás usando el ID interno y la clave del entorno correcto.",
+        "content": {"text/plain": {"schema": {"type": "string"}, "example": "Check not found"}}
+      }
     },
     "schemas": {
       "LaunchItem": {
         "type": "object",
         "required": ["id", "doc", "status", "response"],
         "properties": {
-          "id": {"type": "integer"},
-          "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+          "id": {"type": "integer", "description": "ID interno para consultar el resultado y los reportes."},
+          "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}], "description": "Documento enviado en el elemento del lote."},
           "status": {"type": "string", "enum": ["procesando", "finalizado", "error", "lanzamiento_incierto", "pendiente_saldo"]},
-          "response": {"type": "string"}
+          "response": {"type": "string", "description": "Mensaje informativo. Usa `status` para automatizar decisiones."}
         }
       },
       "LaunchResult": {
         "type": "object",
         "required": ["status", "request_ids"],
         "properties": {
-          "status": {"type": "string", "enum": ["success", "partial", "failed"]},
-          "request_ids": {"type": "array", "items": {"$ref": "#/components/schemas/LaunchItem"}},
-          "unprocessed": {"type": "integer", "minimum": 0}
+          "status": {"type": "string", "enum": ["success", "partial", "failed"], "description": "`success`: no hubo rechazos ni incertidumbre; puede incluir consultas pendientes. `partial`: hubo rechazos, incertidumbre o una interrupción tras registrar elementos. `failed`: se detuvo antes de registrar un elemento."},
+          "request_ids": {"type": "array", "items": {"$ref": "#/components/schemas/LaunchItem"}, "description": "Objetos registrados en orden de entrada; no es una lista de números."},
+          "unprocessed": {"type": "integer", "minimum": 0, "description": "Solo en un 503 con JSON. Número de elementos al final del lote que no se procesaron."}
         }
       },
       "ConsumptionGroup": {
         "type": "object",
         "required": ["reference_user_id", "identity_kind", "identity_value", "provider", "consultas", "descontadas", "sin_descuento", "desconocidas", "creditos_estimados", "estimadas_sin_descuento", "estimaciones_desconocidas"],
         "properties": {
-          "reference_user_id": {"type": "integer"},
+          "reference_user_id": {"type": "integer", "description": "ID interno del actor; corresponde a `reference_users[].id`."},
           "identity_kind": {"type": "string", "enum": ["external_id", "email", "legacy"]},
-          "identity_value": {"type": "string"},
-          "provider": {"type": "string"},
-          "consultas": {"type": "integer", "minimum": 0},
-          "descontadas": {"type": "integer", "minimum": 0},
-          "sin_descuento": {"type": "integer", "minimum": 0},
-          "desconocidas": {"type": "integer", "minimum": 0},
-          "creditos_estimados": {"type": "integer", "minimum": 0},
-          "estimadas_sin_descuento": {"type": "integer", "minimum": 0},
-          "estimaciones_desconocidas": {"type": "integer", "minimum": 0}
+          "identity_value": {"type": "string", "description": "Valor de la identidad del actor."},
+          "provider": {"type": "string", "description": "Código del proveedor."},
+          "consultas": {"type": "integer", "minimum": 0, "description": "Solicitudes registradas en el grupo; no equivale a resultados completados ni a cargos."},
+          "descontadas": {"type": "integer", "minimum": 0, "description": "Consultas con descuento de crédito confirmado."},
+          "sin_descuento": {"type": "integer", "minimum": 0, "description": "Consultas con ausencia de descuento confirmada."},
+          "desconocidas": {"type": "integer", "minimum": 0, "description": "Consultas sin confirmación individual del descuento."},
+          "creditos_estimados": {"type": "integer", "minimum": 0, "description": "Consultas estimadas en un crédito cada una. No son cargos confirmados."},
+          "estimadas_sin_descuento": {"type": "integer", "minimum": 0, "description": "Consultas estimadas en cero créditos."},
+          "estimaciones_desconocidas": {"type": "integer", "minimum": 0, "description": "Consultas sin una estimación disponible."}
         }
       },
       "ConsumptionResult": {
@@ -61,7 +92,8 @@
         "name": "check_id",
         "in": "path",
         "required": true,
-        "schema": {"type": "integer", "minimum": 1}
+        "description": "ID interno `request_ids[].id` devuelto por el lanzamiento. No uses el documento ni un ID del proveedor.",
+        "schema": {"type": "integer", "format": "int32", "minimum": 1, "maximum": 2147483647}
       }
     }
   },
@@ -69,8 +101,9 @@
   "paths": {
     "/api/backgroundCheck": {
       "post": {
-        "summary": "Lanzar consultas para un actor de referencia",
-        "description": "Se verifica saldo antes de cada consulta. Si es cero, se guarda pendiente_saldo para revision despues de 24 horas. Si el saldo no se puede validar, devuelve 503 sin procesar la consulta. No relanzar automaticamente una solicitud incierta.",
+        "tags": ["2. Consultas"],
+        "summary": "Lanzar un lote de consultas",
+        "description": "El actor de referencia identifica a quien originó el lote, no a la persona consultada. Envía exactamente un `user_id` o un `email` no nulo. El servidor valida el lote completo antes de contactar al proveedor y comprueba el saldo antes de cada elemento.\n\n| Estado por elemento | Qué significa y qué hacer |\n| --- | --- |\n| `procesando` | Aceptado; conserva el ID y sincroniza. |\n| `finalizado` | El proveedor lo dio por finalizado; sincroniza si el resultado todavía no está guardado. |\n| `pendiente_saldo` | Guardado en cola con el mismo ID; no reenviar. |\n| `error` | Rechazo definitivo; revisa el mensaje y corrige el dato si corresponde. No reintentes una restricción del titular. |\n| `lanzamiento_incierto` | No se pudo confirmar el lanzamiento; conserva el ID y consulta a soporte. No reenviar automáticamente. |\n\nUn HTTP `200` no significa que todos los elementos finalizaron. El lanzamiento no ofrece una clave de idempotencia.",
         "requestBody": {
           "required": true,
           "content": {
@@ -79,11 +112,21 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["provider", "checks"],
-                "oneOf": [{"required": ["user_id"]}, {"required": ["email"]}],
+                "description": "Omite el campo de identidad que no utilices.",
+                "oneOf": [
+                  {"required": ["user_id"], "properties": {
+                    "user_id": {"oneOf": [{"type": "string", "pattern": "\\S"}, {"type": "integer"}]},
+                    "email": {"type": "string", "nullable": true, "enum": [null]}
+                  }},
+                  {"required": ["email"], "properties": {
+                    "email": {"type": "string", "pattern": "\\S"},
+                    "user_id": {"type": "string", "nullable": true, "enum": [null]}
+                  }}
+                ],
                 "properties": {
-                  "user_id": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-                  "email": {"type": "string"},
-                  "provider": {"type": "string", "example": "tus-datos"},
+                  "user_id": {"description": "Identificador externo de tu sistema. Usa una cadena para conservar ceros iniciales.", "oneOf": [{"type": "string", "nullable": true}, {"type": "integer"}]},
+                  "email": {"type": "string", "nullable": true, "description": "Correo del actor de referencia cuando no envías `user_id`."},
+                  "provider": {"type": "string", "enum": ["tus-datos"], "description": "Debe estar habilitado para tu tenant. Verifica el código con `GET /api/providers`."},
                   "checks": {
                     "type": "array", "minItems": 1,
                     "items": {
@@ -92,14 +135,24 @@
                       "required": ["typedoc", "doc"],
                       "properties": {
                         "typedoc": {"type": "string", "enum": ["CC", "CE", "INT", "NIT", "PP", "PPT", "NOMBRE"]},
-                        "doc": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-                        "fechaE": {"type": "string", "nullable": true},
-                        "name": {"type": "string", "nullable": true},
-                        "force": {"type": "boolean", "nullable": true},
-                        "resolve_name": {"type": "boolean", "nullable": true}
+                        "doc": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 100}, {"type": "integer"}], "description": "Campo obligatorio, incluso para `NOMBRE`. No puede quedar en blanco. Usa una cadena para conservar ceros iniciales."},
+                        "fechaE": {"type": "string", "nullable": true, "description": "Fecha de expedición en `dd/mm/yyyy` cuando el proveedor la requiere (por ejemplo, `CE`)."},
+                        "name": {"type": "string", "nullable": true, "description": "Nombre de la persona consultada cuando el proveedor lo requiere (por ejemplo, `INT` y `PP`)."},
+                        "force": {"type": "boolean", "nullable": true, "default": false, "description": "`true` solicita una consulta forzada al proveedor y se estima un crédito si la acepta. Usa `false` salvo que necesites forzarla."},
+                        "resolve_name": {"type": "boolean", "nullable": true, "default": false, "description": "Pide al proveedor resolver la ambigüedad del nombre."}
                       }
                     }
                   }
+                }
+              },
+              "examples": {
+                "porUsuario": {
+                  "summary": "Un documento, con ID externo",
+                  "value": {"provider": "tus-datos", "user_id": "operador-demo-01", "checks": [{"typedoc": "CC", "doc": "00000001", "force": false}]}
+                },
+                "porCorreo": {
+                  "summary": "Un lote, con correo como actor",
+                  "value": {"provider": "tus-datos", "email": "operador@example.com", "checks": [{"typedoc": "CC", "doc": "00000001"}, {"typedoc": "CE", "doc": "00000002", "fechaE": "01/02/2020"}]}
                 }
               }
             }
@@ -107,36 +160,93 @@
         },
         "responses": {
           "200": {
-            "description": "Lote procesado; status es success o partial",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LaunchResult"}}}
+            "description": "Lote procesado. Revisa cada elemento: el resultado global puede ser `success` o `partial`.",
+            "content": {"application/json": {
+              "schema": {"$ref": "#/components/schemas/LaunchResult"},
+              "examples": {
+                "aceptado": {"value": {"status": "success", "request_ids": [{"id": 1042, "doc": "00000001", "status": "procesando", "response": "Consulta aceptada"}]}},
+                "finalizado": {"value": {"status": "success", "request_ids": [{"id": 1042, "doc": "00000001", "status": "finalizado", "response": "Consulta finalizada"}]}},
+                "sinSaldo": {"value": {"status": "success", "request_ids": [{"id": 1042, "doc": "00000001", "status": "pendiente_saldo", "response": "Consulta pendiente por falta de saldo"}]}},
+                "incierto": {"value": {"status": "partial", "request_ids": [{"id": 1042, "doc": "00000001", "status": "lanzamiento_incierto", "response": "Lanzamiento incierto; no relanzar automaticamente"}]}},
+                "rechazoTitular": {"value": {"status": "partial", "request_ids": [{"id": 1042, "doc": "00000001", "status": "error", "response": "Consulta restringida por el titular"}]}},
+                "rechazoValidacion": {"value": {"status": "partial", "request_ids": [{"id": 1042, "doc": "00000001", "status": "error", "response": "Consulta rechazada por validacion"}]}}
+              }
+            }}
           },
-          "400": {"description": "Solicitud invalida; no se llama al proveedor"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant o proveedor deshabilitado"},
-          "503": {"description": "Servicio no disponible; si hubo procesamiento devuelve request_ids y unprocessed"}
+          "400": {
+            "description": "JSON o campos inválidos. No se llama al proveedor. Corrige el cuerpo antes de reintentar.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "example": "Invalid request"}}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {
+            "description": "El tenant está deshabilitado, o el proveedor no está habilitado o no se admite para lanzar consultas.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "tenant": {"value": "Tenant disabled"},
+              "proveedor": {"value": "Provider not enabled"}
+            }}}
+          },
+          "503": {
+            "description": "Si la interrupción ocurre durante el lote, devuelve JSON con `request_ids` (puede estar vacío) y `unprocessed`. Si falla la autenticación, la búsqueda o la configuración del proveedor antes de iniciar el lote, devuelve texto plano.",
+            "content": {
+              "application/json": {
+                "schema": {"allOf": [{"$ref": "#/components/schemas/LaunchResult"}, {"required": ["unprocessed"]}]},
+                "examples": {
+                  "parcial": {"value": {"status": "partial", "request_ids": [{"id": 1042, "doc": "00000001", "status": "procesando", "response": "Consulta aceptada"}], "unprocessed": 1}},
+                  "sinProcesar": {"value": {"status": "failed", "request_ids": [], "unprocessed": 1}},
+                  "resultadoIncierto": {"value": {"status": "partial", "request_ids": [{"id": 1042, "doc": "00000001", "status": "lanzamiento_incierto", "response": "Lanzamiento incierto; no relanzar automaticamente"}], "unprocessed": 0}}
+                }
+              },
+              "text/plain": {"schema": {"type": "string"}, "examples": {
+                "autenticacion": {"value": "Authentication unavailable"},
+                "busquedaProveedor": {"value": "Provider lookup unavailable"},
+                "configuracionProveedor": {"value": "Provider unavailable"}
+              }}
+            }
+          }
         }
       }
     },
     "/api/providers": {
       "get": {
-        "summary": "Proveedores activos habilitados para el tenant",
+        "tags": ["1. Acceso"],
+        "summary": "Verificar acceso y listar proveedores",
+        "description": "Es la primera llamada recomendada: comprueba que la clave funciona y devuelve solo proveedores activos habilitados para tu tenant. Usa `code` en las solicitudes; `name` es para mostrar. Un arreglo vacío no es un error de autenticación.",
         "responses": {
-          "200": {"description": "Objeto providers con code y name"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "503": {"description": "Consulta no disponible"}
+          "200": {
+            "description": "Catálogo habilitado para el tenant.",
+            "content": {"application/json": {
+              "schema": {
+                "type": "object", "required": ["providers"],
+                "properties": {"providers": {"type": "array", "items": {
+                  "type": "object", "required": ["code", "name"],
+                  "properties": {"code": {"type": "string"}, "name": {"type": "string"}}
+                }}}
+              },
+              "example": {"providers": [{"code": "tus-datos", "name": "TusDatos"}]}
+            }}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "503": {
+            "description": "No se pudo autenticar la clave o consultar los proveedores.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "proveedores": {"value": "Provider lookup unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/referenceUsers": {
       "get": {
-        "summary": "Listar actores de referencia del tenant autenticado",
-        "description": "Incluye actores sin consultas. Orden por ID; la busqueda es literal e insensible a mayusculas.",
+        "tags": ["4. Actores y consumo"],
+        "summary": "Listar actores de referencia",
+        "description": "Lista los actores del tenant, incluso si no tienen consultas; no es un directorio de personas consultadas. Orden ascendente por ID. Incrementa `offset` en `limit` para obtener la siguiente página; una página con menos elementos que `limit` indica el final del listado en ese momento. No se devuelve un total.",
         "parameters": [
-          {"name": "identity_kind", "in": "query", "schema": {"type": "string", "enum": ["external_id", "email", "legacy"]}},
-          {"name": "search", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 200}},
-          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
-          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 0}}
+          {"name": "identity_kind", "in": "query", "description": "Tipo de identidad: ID externo, correo o identidad histórica.", "schema": {"type": "string", "enum": ["external_id", "email", "legacy"]}},
+          {"name": "search", "in": "query", "description": "Subcadena literal en el valor de la identidad, sin distinguir mayúsculas.", "schema": {"type": "string", "minLength": 1, "maxLength": 200}, "example": "operador-demo"},
+          {"name": "limit", "in": "query", "description": "Tamaño máximo de página.", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "offset", "in": "query", "description": "Cantidad de filas filtradas que se omiten.", "schema": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 0}}
         ],
         "responses": {
           "200": {
@@ -153,7 +263,7 @@
                         "type": "object",
                         "required": ["id", "identity_kind", "identity_value", "created_at"],
                         "properties": {
-                          "id": {"type": "integer"},
+                          "id": {"type": "integer", "description": "ID interno del actor; distinto del `user_id` externo."},
                           "identity_kind": {"type": "string", "enum": ["external_id", "email", "legacy"]},
                           "identity_value": {"type": "string"},
                           "created_at": {"type": "string", "format": "date-time"}
@@ -163,89 +273,182 @@
                     "limit": {"type": "integer"},
                     "offset": {"type": "integer"}
                   }
-                }
+                },
+                "example": {"reference_users": [{"id": 15, "identity_kind": "external_id", "identity_value": "operador-demo-01", "created_at": "2026-01-15T14:30:00+00:00"}], "limit": 50, "offset": 0}
               }
             }
           },
-          "400": {"description": "Filtros invalidos o no admitidos"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "503": {"description": "Listado no disponible"}
+          "400": {
+            "description": "Filtro o paginación inválidos, o se envió un parámetro no admitido.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "example": "Invalid reference user filters"}}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "503": {
+            "description": "No se pudo autenticar la clave o consultar los actores.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "actores": {"value": "Reference users unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/consumption": {
       "get": {
-        "summary": "Consumo agrupado por actor y proveedor del tenant",
-        "description": "from es inclusivo y to exclusivo. Las fechas deben incluir zona horaria. Los historicos se agrupan aparte e interpretan como UTC. Las metricas estimadas no son cargos confirmados; la cuenta puede tener consultas externas. user_id filtra identidades externas y no vincula identidades legacy.",
+        "tags": ["4. Actores y consumo"],
+        "summary": "Consultar consumo por actor y proveedor",
+        "description": "Agrupa las solicitudes por actor y proveedor. Separa las consultas nuevas (`current`) y las históricas (`historical`); las fechas históricas sin zona se interpretan como UTC al filtrar. Las fechas nuevas corresponden a la solicitud, no a la finalización. Si envías ambos límites, `from` debe ser anterior a `to`. Sin coincidencias devuelve arreglos vacíos. Las estimaciones y los cargos confirmados son métricas separadas: no las sumes ni las uses como factura o saldo del plan.",
         "parameters": [
-          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}},
-          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}},
-          {"name": "user_id", "in": "query", "schema": {"type": "string"}},
-          {"name": "provider", "in": "query", "schema": {"type": "string"}}
+          {"name": "from", "in": "query", "description": "Fecha inicial inclusiva; exige zona horaria.", "schema": {"type": "string", "format": "date-time"}, "example": "2026-01-01T00:00:00Z"},
+          {"name": "to", "in": "query", "description": "Fecha final exclusiva; exige zona horaria.", "schema": {"type": "string", "format": "date-time"}, "example": "2026-02-01T00:00:00Z"},
+          {"name": "user_id", "in": "query", "description": "ID externo exacto de tu sistema (`external_id`); no es el ID interno del actor y no incluye correos ni identidades históricas.", "schema": {"type": "string"}, "example": "operador-demo-01"},
+          {"name": "provider", "in": "query", "description": "Código exacto del proveedor.", "schema": {"type": "string"}, "example": "tus-datos"}
         ],
         "responses": {
           "200": {
-            "description": "Consumo actual e historico por actor y proveedor",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConsumptionResult"}}}
+            "description": "Consumo actual e histórico por actor y proveedor.",
+            "content": {"application/json": {
+              "schema": {"$ref": "#/components/schemas/ConsumptionResult"},
+              "example": {
+                "current": [{"reference_user_id": 15, "identity_kind": "external_id", "identity_value": "operador-demo-01", "provider": "tus-datos", "consultas": 3, "descontadas": 0, "sin_descuento": 0, "desconocidas": 3, "creditos_estimados": 1, "estimadas_sin_descuento": 1, "estimaciones_desconocidas": 1}],
+                "historical": [],
+                "historical_timezone_assumption": "UTC"
+              }
+            }}
           },
-          "400": {"description": "Filtros invalidos"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "503": {"description": "Consulta no disponible"}
+          "400": {
+            "description": "Fecha inválida o sin zona, intervalo invertido o vacío, o filtro de actor/proveedor en blanco.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "example": "Invalid consumption filters"}}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "503": {
+            "description": "No se pudo autenticar la clave o consultar el consumo.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "consumo": {"value": "Consumption unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/backgroundCheckSyncStatus": {
       "get": {
-        "summary": "Sincronizar consultas del tenant autenticado",
+        "tags": ["2. Consultas"],
+        "summary": "Sincronizar consultas y revisar la cola por saldo",
+        "description": "Actualiza los estados pendientes y recupera los resultados disponibles del tenant. No lanza un lote nuevo. `processing` refleja si había consultas en procesamiento antes de la sincronización; no indica si un ID concreto finalizó. `pending_balance` incluye solo los IDs que siguen en espera o en envío por la cola de saldo. Que un ID no aparezca en esa lista no confirma que haya finalizado.",
         "responses": {
-          "200": {"description": "Estado de procesamiento y pending_balance con IDs pendientes del tenant"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "503": {"description": "Sincronizacion no disponible"}
+          "200": {
+            "description": "La operación de sincronización respondió; puede quedar trabajo pendiente.",
+            "content": {"application/json": {
+              "schema": {
+                "type": "object", "required": ["status", "processing", "pending_balance"],
+                "properties": {
+                  "status": {"type": "string", "enum": ["success"]},
+                  "processing": {"type": "boolean", "description": "Había al menos una consulta en procesamiento antes de sincronizar."},
+                  "pending_balance": {"type": "array", "items": {"type": "integer"}, "description": "IDs internos en espera de saldo o en envío desde esa cola."}
+                }
+              },
+              "example": {"status": "success", "processing": true, "pending_balance": [1043]}
+            }}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "503": {
+            "description": "No se pudo autenticar la clave o sincronizar las consultas.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "sincronizacion": {"value": "Synchronization unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/backgroundCheckResults/{check_id}": {
       "get": {
-        "summary": "Resultado de una consulta del tenant",
+        "tags": ["3. Resultados y reportes"],
+        "summary": "Recuperar el resultado JSON de una consulta",
+        "description": "Devuelve el JSON almacenado del proveedor tal como se recibió, sin un objeto envolvente de Entity Watcher. Los campos pueden variar por proveedor, tipo de consulta o fuentes disponibles. Trata todos los campos como datos sensibles. Si acabas de lanzar la consulta, sincroniza y vuelve a solicitar el resultado con el mismo ID.",
         "parameters": [{"$ref": "#/components/parameters/checkId"}],
         "responses": {
-          "200": {"description": "Resultado"},
-          "400": {"description": "ID invalido"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "404": {"description": "Consulta o resultado no encontrado"},
-          "503": {"description": "Resultados no disponibles"}
+          "200": {
+            "description": "Resultado guardado. Ejemplo ilustrativo: los campos de hallazgos no están garantizados.",
+            "content": {"application/json": {
+              "schema": {"type": "object", "additionalProperties": true},
+              "example": {"dict_hallazgos": {"altos": [], "medios": [], "bajos": []}}
+            }}
+          },
+          "400": {
+            "description": "El ID debe ser un entero positivo dentro del rango documentado.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "example": "Invalid check ID"}}
+          },
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "404": {
+            "description": "La consulta no existe para tu tenant o todavía no se ha guardado su resultado. El código no distingue esos casos.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "example": "Check or result not found"}}
+          },
+          "503": {
+            "description": "No se pudo autenticar la clave o recuperar el resultado.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "resultado": {"value": "Results unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/getCheckReport_pdf/{check_id}": {
       "get": {
-        "summary": "Reporte PDF de una consulta del tenant",
+        "tags": ["3. Resultados y reportes"],
+        "summary": "Descargar el reporte PDF",
+        "description": "Recupera el reporte del proveedor cuando la consulta está finalizada y tiene un resultado asociado. Guarda el cuerpo como bytes, por ejemplo en `reporte.pdf`; no lo decodifiques como JSON ni como texto. Comparte el archivo solo con destinatarios autorizados.",
         "parameters": [{"$ref": "#/components/parameters/checkId"}],
         "responses": {
-          "200": {"description": "Reporte PDF"},
-          "400": {"description": "ID invalido o consulta no finalizada"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "404": {"description": "Consulta no encontrada"},
-          "503": {"description": "Reporte no disponible"}
+          "200": {
+            "description": "PDF binario del proveedor.",
+            "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "400": {"$ref": "#/components/responses/ReportNotReady"},
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "404": {"$ref": "#/components/responses/CheckNotFound"},
+          "503": {
+            "description": "No se pudo autenticar la clave o recuperar el reporte.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "reporte": {"value": "Report unavailable"}
+            }}}
+          }
         }
       }
     },
     "/api/getCheckReport_html/{check_id}": {
       "get": {
-        "summary": "Reporte HTML de una consulta del tenant",
+        "tags": ["3. Resultados y reportes"],
+        "summary": "Obtener el reporte HTML",
+        "description": "Recupera el HTML del proveedor cuando la consulta está finalizada y tiene un resultado asociado. Pídelo desde tu backend con la clave y trata el HTML como contenido externo: no lo insertes directamente en páginas de tu aplicación.",
         "parameters": [{"$ref": "#/components/parameters/checkId"}],
         "responses": {
-          "200": {"description": "Reporte HTML"},
-          "400": {"description": "ID invalido o consulta no finalizada"},
-          "401": {"description": "Clave invalida"},
-          "403": {"description": "Tenant deshabilitado"},
-          "404": {"description": "Consulta no encontrada"},
-          "503": {"description": "Reporte no disponible"}
+          "200": {
+            "description": "Documento HTML completo del proveedor, no JSON.",
+            "content": {"text/html": {
+              "schema": {"type": "string"},
+              "example": "<!doctype html><html><body><h1>Reporte</h1></body></html>"
+            }}
+          },
+          "400": {"$ref": "#/components/responses/ReportNotReady"},
+          "401": {"$ref": "#/components/responses/InvalidKey"},
+          "403": {"$ref": "#/components/responses/TenantDisabled"},
+          "404": {"$ref": "#/components/responses/CheckNotFound"},
+          "503": {
+            "description": "No se pudo autenticar la clave o recuperar el reporte.",
+            "content": {"text/plain": {"schema": {"type": "string"}, "examples": {
+              "autenticacion": {"value": "Authentication unavailable"},
+              "reporte": {"value": "Report unavailable"}
+            }}}
+          }
         }
       }
     }

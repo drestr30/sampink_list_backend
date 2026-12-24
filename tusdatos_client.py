@@ -2,7 +2,7 @@ import requests
 import base64
 import os
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from models import BackgroundCheckRequest
 from db_operations import (
@@ -72,7 +72,7 @@ def get_balance() -> Balance:
         base_url += "/api"
     try:
         response = requests.get(
-            f"{base_url}/plans",
+            f"{base_url}/plans/",
             params={"exclude": "checks"}, headers=get_headers(), timeout=(5, 30),
             allow_redirects=False,
         )
@@ -82,17 +82,26 @@ def get_balance() -> Balance:
         raise BalanceError("http_error", response.status_code)
     try:
         data = response.json()
+        if isinstance(data, list):
+            if not data:
+                raise ValueError("No plans available")
+            data = data[0]
         if not isinstance(data, dict):
             raise ValueError("Invalid balance")
         amount = data["amount"]
         purchase_amount = data["purchase_amount"]
         purchase_date = data["purchase_date"]
+        if isinstance(purchase_date, dict) and type(purchase_date.get("$date")) is int:
+            purchase_date = (
+                datetime(1970, 1, 1, tzinfo=timezone.utc)
+                + timedelta(milliseconds=purchase_date["$date"])
+            ).date().isoformat()
         if (type(amount) is not int or type(purchase_amount) is not int
                 or not 0 <= amount <= 2147483647 or not 0 <= purchase_amount <= 2147483647
                 or not isinstance(purchase_date, str)):
             raise ValueError("Invalid balance fields")
         date.fromisoformat(purchase_date)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         raise BalanceError("invalid_response", response.status_code) from None
     return Balance(amount, purchase_amount, purchase_date)
 
